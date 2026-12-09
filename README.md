@@ -131,6 +131,36 @@ File uplink from the GDS (`fprime-cli`/test API `upload_file`) goes through the 
 > fprime_gds.common.yamcs_transport: already registered by fprime_yamcs.gds.transport` once per GDS process, which is
 > expected until fprime-gds drops its built-in.
 
+## GDS Start-Up Plugins: `gds_app` and `gds_function`
+
+`fprime-yamcs` launches the installed `fprime-gds` start-up plugins the way `fprime-gds` does: every enabled
+`gds_app` plugin runs as its own process (logging under `<logs>/<plugin name>/`) and every enabled `gds_function`
+plugin is run in the launcher process. Their options are parsed from the command line and from `fprime-gds.yml`,
+and each plugin can be turned off with its `--disable-<plugin name>` flag.
+
+The plugins are backed by YAMCS. Unless a data transport is selected explicitly (`--data-transport-selection`, or
+the deprecated `--no-zmq`), the launcher hands the plugins the [`yamcs` data transport](#gds-data-transport-plugin---data-transport-selection-yamcs)
+pointed at the server it starts: the URL comes from the HTTP port of the YAMCS configuration and the instance is the
+F Prime instance of the launch. A plugin built on the standard GDS pipeline (`GdsStandardApp`) therefore receives
+events and telemetry from, and sends commands through, YAMCS without change. `--yamcs-url` (e.g. to supply
+credentials), `--yamcs-instance` and `--yamcs-processor` override what the launcher supplies.
+
+```
+fprime-yamcs --yamcs-url http://operator:secret@127.0.0.1:8090 ...
+```
+
+Plugins using the standard pipeline and `gds_function` plugins are started once the YAMCS instance is running;
+other `gds_app` plugins are started immediately. The plugins receive the launcher's argument namespace, including the
+selected communication adapter and its options: a plugin placed in the communication path (e.g. the `link-emulator`
+plugin of `fprime-link-emulator`) finds the TCP server of `fprime-comm-bridge` where it finds the one of `fprime-gds`.
+
+> [!NOTE]
+> Backing plugins with YAMCS needs an `fprime-gds` with the `data_transport` plugin category
+> ([nasa/fprime-gds#386](https://github.com/nasa/fprime-gds/pull/386), merged; in the 4.4.2 pre-releases, not in
+> 4.4.1). On an earlier `fprime-gds`, plugins built on the standard pipeline are not launched (a warning names them)
+> and other `gds_app` / `gds_function` plugins are launched without a data transport. The built-in
+> `custom-data-handlers-app` of `fprime-gds` is only launched when a `data_handler` plugin is installed.
+
 ## Configuration 
 
 YAMCS is powerful and has many configuration properties. `fprime-yamcs` requires one instance of YAMCS defined in the configuration to have the following MDB:

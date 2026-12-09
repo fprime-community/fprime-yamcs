@@ -20,6 +20,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 """
 import atexit
+import copy
 import fnmatch
 import os
 import json
@@ -29,6 +30,7 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.error
 import urllib.request
 import webbrowser
 
@@ -39,7 +41,8 @@ from typing import Any, Dict, List, Optional, Tuple
 from pathlib import Path
 
 from fprime_gds.executables.cli import ConfigDrivenParser, DictionaryParser, BinaryDeployment, LogDeployParser, ParserBase, PluginArgumentParser
-from fprime_gds.executables.run_deployment import BASE_MODULE_ARGUMENTS, app_connection, launch_app, launch_process
+from fprime_gds.executables.apps import CustomDataHandlers, GdsStandardApp
+from fprime_gds.executables.run_deployment import BASE_MODULE_ARGUMENTS, app_connection, launch_app, launch_plugin, launch_process
 from fprime_gds.plugin.system import Plugins
 
 from fprime_gds.common.communication.bridge import DEFAULT_COMMUNICATION, DEFAULT_FRAMING
@@ -65,8 +68,17 @@ DIRECT_COMMUNICATION_SELECTIONS = {"udp", "none"}
 BRIDGE_GROUND_SELECTION = BRIDGE_GROUND_ADAPTER.get_name()
 BRIDGE_GROUND_OPTION_PREFIX = f"--{BRIDGE_GROUND_SELECTION}-"
 
-# The launcher only selects the communication adapter; framing is fixed to the bridge default
-LAUNCHER_PLUGIN_CATEGORIES = ["communication"]
+# The bridge only takes the communication adapter from the launcher; framing is fixed to the bridge default
+BRIDGE_PLUGIN_CATEGORIES = ["communication"]
+# Start-up plugins launched alongside YAMCS, as fprime-gds launches them
+GDS_PLUGIN_CATEGORIES = ["gds_app", "gds_function"]
+LAUNCHER_PLUGIN_CATEGORIES = BRIDGE_PLUGIN_CATEGORIES + GDS_PLUGIN_CATEGORIES
+
+# fprime-gds plugin category and selection backing the standard GDS pipeline of the plugins with YAMCS
+DATA_TRANSPORT_CATEGORY = "data_transport"
+YAMCS_DATA_TRANSPORT = "yamcs"
+YAMCS_READY_POLL_SECONDS = 1
+YAMCS_READY_TIMEOUT_SECONDS = 120
 
 
 def sdls_encryption_config(key_file: Path, spi: int) -> Dict[str, Any]:
@@ -171,7 +183,7 @@ def comm_bridge_arguments(parsed_args) -> List[str]:
         argument list for fprime-comm-bridge
     """
     communication_arguments = without_options(
-        PluginArgumentParser(Plugins(LAUNCHER_PLUGIN_CATEGORIES)).reproduce_cli_args(parsed_args),
+        PluginArgumentParser(Plugins(BRIDGE_PLUGIN_CATEGORIES)).reproduce_cli_args(parsed_args),
         BRIDGE_GROUND_OPTION_PREFIX,
     )
     return communication_arguments + [
@@ -715,6 +727,137 @@ def launch_yamcs_maven(parsed_args, environment, jvm_args, plugin_jars, reason: 
                           env=environment)
 
 
+def supports_data_transport() -> bool:
+    """ True when the installed fprime-gds has the data_transport plugin category (nasa/fprime-gds#386) """
+    return DATA_TRANSPORT_CATEGORY in Plugins.get_all_categories()
+
+
+def gds_plugin_classes(category: str) -> list:
+    """ Bound classes of the enabled start-up plugins of a category that the launcher starts
+
+    fprime-gds's built-in custom-data-handlers-app only hosts data_handler plugins, so it is left out when none is
+    installed. Without the data_transport category the standard GDS pipeline cannot be backed by YAMCS, so plugins
+    built on it (GdsStandardApp) are left out with a warning.
+
+    Args:
+        category: "gds_app" or "gds_function"
+    Returns:
+        list of plugin classes bound to their arguments
+    """
+    selected = []
+    for bound_class in Plugins.system().get_feature_classes(category):
+        plugin_class = getattr(bound_class, "func", bound_class)
+        if plugin_class is CustomDataHandlers and not Plugins(["data_handler"]).get_plugins("data_handler"):
+            continue
+        if issubclass(plugin_class, GdsStandardApp) and not supports_data_transport():
+            print(f"[WARNING] Not launching {category} plugin '{plugin_name(plugin_class)}': it uses the standard GDS "
+                  f"pipeline, which needs an fprime-gds with the {DATA_TRANSPORT_CATEGORY} plugin category to read "
+                  "from YAMCS.", file=sys.stderr)
+            continue
+        selected.append(bound_class)
+    return selected
+
+
+def plugin_name(plugin_class) -> str:
+    """ Name of a plugin class: get_name() when implemented, else the class name """
+    return getattr(plugin_class, "get_name", lambda: plugin_class.__name__)()
+
+
+def plugin_namespace(parsed_args):
+    """ Build the namespace handed to the start-up plugins, with YAMCS as the backing data transport
+
+    The namespace is the launcher's own (communication adapter selection and options, dictionary, logs, ...) plus
+    the data transport: unless another transport was selected explicitly, `yamcs` is selected and pointed at the
+    YAMCS server and instance of this launch. `--yamcs-url`, `--yamcs-instance` and `--yamcs-processor` given by the
+    user are kept. The transport is then bound as fprime-gds does (connection_transport, connection_uri), so a
+    plugin built on the standard GDS pipeline reads from and commands through YAMCS unchanged.
+
+    Args:
+        parsed_args: parsed argument namespace
+    Returns:
+        copy of the namespace for the plugins
+    """
+    namespace = copy.copy(parsed_args)
+    if not supports_data_transport():
+        return namespace
+    from fprime_gds.executables.cli import MiddleWareParser
+    from fprime_yamcs.gds.transport import YamcsClient
+
+    if getattr(namespace, "zmq", True) and getattr(namespace, f"{DATA_TRANSPORT_CATEGORY}_selection", None) is None:
+        namespace.data_transport_selection = YAMCS_DATA_TRANSPORT
+        if getattr(namespace, "yamcs_url", None) in (None, YamcsClient.DEFAULT_URL):
+            namespace.yamcs_url = yamcs_web_url(parsed_args.yamcs_config_dir).rstrip("/")
+        if getattr(namespace, "yamcs_instance", None) is None and parsed_args.yamcs_events_instance is not None:
+            namespace.yamcs_instance = str(parsed_args.yamcs_events_instance)
+    return MiddleWareParser().handle_arguments(namespace, client=True)
+
+
+def wait_for_yamcs(namespace, yamcs_process):
+    """ Block until the YAMCS instance the plugins connect to is running
+
+    The yamcs data transport fails to connect before the instance runs, so the plugins using it are started after
+    it. A server that demands authentication is taken as running; after YAMCS_READY_TIMEOUT_SECONDS the plugins are
+    launched regardless.
+
+    Args:
+        namespace: plugin namespace carrying yamcs_url and yamcs_instance
+        yamcs_process: the launched YAMCS process, whose exit ends the wait with an error
+    """
+    from fprime_yamcs.gds.transport import redact_url, split_credentials
+
+    url, _ = split_credentials(namespace.yamcs_url if "://" in namespace.yamcs_url else f"http://{namespace.yamcs_url}")
+    instances_url = f"{url.rstrip('/')}/api/instances"
+    wanted = getattr(namespace, "yamcs_instance", None)
+    print(f"[INFO] Waiting for YAMCS at {redact_url(url)} before launching GDS plugins")
+    deadline = time.monotonic() + YAMCS_READY_TIMEOUT_SECONDS
+    while time.monotonic() < deadline:
+        if yamcs_process.poll() is not None:
+            raise Exception("[ERROR] YAMCS exited before the GDS plugins could be launched.")
+        try:
+            with urllib.request.urlopen(instances_url, timeout=1) as response:
+                instances = json.load(response).get("instances", [])
+            states = {instance.get("name"): instance.get("state") for instance in instances}
+            if (states.get(wanted) if wanted is not None else next(iter(states.values()), None)) == "RUNNING":
+                return
+        except urllib.error.HTTPError as exc:
+            if exc.code in (401, 403):
+                return
+        except Exception:
+            pass
+        time.sleep(YAMCS_READY_POLL_SECONDS)
+    print(f"[WARNING] YAMCS not running after {YAMCS_READY_TIMEOUT_SECONDS} seconds; launching GDS plugins anyway.",
+          file=sys.stderr)
+
+
+def launch_gds_plugins(parsed_args, yamcs_process):
+    """ Launch the gds_app and gds_function start-up plugins, backed by YAMCS
+
+    Mirrors fprime-gds: each enabled gds_app plugin runs as its own process, each gds_function plugin is run in
+    this process. Plugins built on the standard GDS pipeline (GdsStandardApp) and gds_function plugins are started
+    once YAMCS runs; other gds_app plugins (e.g. one sitting in the communication path) are started right away.
+    Nothing happens (and YAMCS is not waited for) when there is no plugin to launch.
+
+    Args:
+        parsed_args: parsed argument namespace
+        yamcs_process: the launched YAMCS process
+    """
+    apps, functions = [gds_plugin_classes(category) for category in GDS_PLUGIN_CATEGORIES]
+    if not apps and not functions:
+        return
+    namespace = plugin_namespace(parsed_args)
+    pipeline_apps = [app for app in apps if issubclass(getattr(app, "func", app), GdsStandardApp)]
+    for app in apps:
+        if app not in pipeline_apps:
+            launch_plugin(namespace, app(namespace=namespace))
+    yamcs_backed = getattr(namespace, f"{DATA_TRANSPORT_CATEGORY}_selection", None) == YAMCS_DATA_TRANSPORT
+    if yamcs_backed and (pipeline_apps or functions):
+        wait_for_yamcs(namespace, yamcs_process)
+    for app in pipeline_apps:
+        launch_plugin(namespace, app(namespace=namespace))
+    for function in functions:
+        function().run(namespace)
+
+
 def parse_args():
     """ Parse the arguments for F Prime YAMCS"""
     argument_handlers = [
@@ -763,6 +906,7 @@ def main():
         processes = [launcher(parsed_args) for launcher in launched_bridges + launched_apps + [launch_yamcs]]
         if parsed_args.gui == "html":
             launch_browser(parsed_args)
+        launch_gds_plugins(parsed_args, processes[-1])
         print("[INFO] F Prime/YAMCS is now running. CTRL-C to shutdown all components.")
         processes[-1].wait()
     except KeyboardInterrupt:
