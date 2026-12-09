@@ -19,9 +19,32 @@
     Check https://mvnrepository.com/artifact/org.yamcs/yamcs-core
     -->
     <yamcsVersion>5.14.2</yamcsVersion>
+    <!--
+    Security overrides of jars Yamcs resolves transitively: Yamcs ${yamcsVersion} resolves
+    versions with published advisories. Drop an override once Yamcs resolves at least it.
+    -->
+    <nettyVersion>4.1.142.Final</nettyVersion>
+    <guavaVersion>33.7.2-jre</guavaVersion>
     <!-- Set true to skip the tar.gz bundle without skipping plugin detection -->
     <yamcs.bundle.skip>false</yamcs.bundle.skip>
   </properties>
+
+  <dependencyManagement>
+    <dependencies>
+      <dependency>
+        <groupId>io.netty</groupId>
+        <artifactId>netty-bom</artifactId>
+        <version>${nettyVersion}</version>
+        <type>pom</type>
+        <scope>import</scope>
+      </dependency>
+      <dependency>
+        <groupId>com.google.guava</groupId>
+        <artifactId>guava</artifactId>
+        <version>${guavaVersion}</version>
+      </dependency>
+    </dependencies>
+  </dependencyManagement>
 
   <dependencies>
     <!-- Yamcs core framework -->
