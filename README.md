@@ -174,6 +174,35 @@ mdb:
 
 This is to allow for automatic dictionary generation. Users declining this service must specify: `--no-convert-dictionary`.
 
+## CFDP
+
+CFDP is on by default: the shipped configuration runs the YAMCS `org.yamcs.cfdp.CfdpService` (class 1 and
+class 2, both directions) next to `FprimeFilePacketService`, for deployments that have `Svc.Ccsds.CfdpManager`
+(e.g. the `FileHandlingCfdp` subtopology). A deployment without it is unaffected.
+
+`CfdpManager` sends and receives its PDUs on the same APID (3) and packet descriptor as `Fw::FilePacket`
+(`Svc.FileUplink`/`Svc.FileDownlink`). The first byte after the descriptor tells them apart: a file packet type
+is 0..3, a CFDP PDU starts with the version bits `001` (`0x20` or above). `FprimeFilePacketService` handles the
+file packets and passes the PDUs to the `cfdp_in` stream; PDUs from YAMCS leave through `cfdp_out` into
+`tc_realtime` (`etc/fprime-cfdp.sql`). Both services appear in the YAMCS file-transfer view.
+
+The defaults match F Prime's; override them to match the deployment:
+
+| Argument | Default | F Prime counterpart |
+| --- | --- | --- |
+| `--yamcs-cfdp-remote-entity-id` | `42` | `CfdpManager` parameter `LocalEid` |
+| `--yamcs-cfdp-local-entity-id` | `100` | the destination entity the deployment sends to (`FileInDefaultDestEntityId`, command arguments) |
+| `--yamcs-cfdp-entity-id-length` | `4` | size of `Cfdp.EntityId` (`CfdpCfg.fpp`, `U32`) |
+| `--yamcs-cfdp-sequence-length` | `4` | size of `Cfdp.TransactionSeq` (`CfdpCfg.fpp`, `U32`) |
+| `--yamcs-cfdp-bucket` | `cfdpDown` | YAMCS bucket receiving downlinked files |
+| `--yamcs-no-cfdp` | | removes the CFDP service and its streams |
+
+Anything else (timers, fault handlers, more entities) is set in the `CfdpService` arguments of a copy of the
+configuration passed with `--yamcs-config-dir`. The arguments above apply to a custom configuration only when
+it has a `CfdpService`; a relative `streamConfig` `sqlFile` is resolved against the configuration directory.
+`tc_realtime` must be created before the SQL file is loaded: the launcher rewrites the configuration with
+sorted keys, so the shipped configuration spells the stream type `TC`.
+
 ## SDLS Encryption (AES-256-GCM)
 
 SDLS is off by default: frames are clear-text unless a key file is supplied. Deployments built on the

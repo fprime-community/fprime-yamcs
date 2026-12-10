@@ -7,6 +7,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
@@ -156,8 +157,25 @@ public class FprimeFilePacketService extends AbstractFileTransferService impleme
     private static final int T_END = 2;
     private static final int T_CANCEL = 3;
 
+    /**
+     * Svc.Ccsds.CfdpManager sends CFDP PDUs on the same APID and descriptor as
+     * Fw::FilePacket. A CFDP PDU header starts with the 3-bit version (001),
+     * so its first byte is at least 0x20; a Fw::FilePacket type is 0..3.
+     */
+    static boolean isCfdpPdu(byte firstPayloadByte) {
+        return (firstPayloadByte & 0xE0) != 0;
+    }
+
+    /** The CFDP PDU carried by an APID 3 space packet: everything after the descriptor. */
+    static byte[] cfdpPdu(byte[] spacePacket) {
+        return Arrays.copyOfRange(spacePacket, CCSDS_PRIMARY_HEADER_LEN + FW_PACKET_DESCRIPTOR_LEN,
+                spacePacket.length);
+    }
+
     // Configuration — downlink
     private String inStreamName;
+    private String cfdpInStreamName;
+    private volatile Stream cfdpInStream;
     private String bucketName;
     private int fileApid;
     private Path downlinkMirrorDir;
@@ -292,6 +310,7 @@ public class FprimeFilePacketService extends AbstractFileTransferService impleme
         spec.addOption("inStream", OptionType.STRING).withDefault("tm_realtime");
         spec.addOption("bucket", OptionType.STRING).withDefault("fprimeFilesIn");
         spec.addOption("fileApid", OptionType.INTEGER).withDefault(DEFAULT_FILE_APID);
+        spec.addOption("cfdpInStream", OptionType.STRING).withDefault("cfdp_in");
         spec.addOption("downlinkMirrorDir", OptionType.STRING).withDefault("/tmp/fprime-downlink");
         // Route uplink through the YAMCS-configured TC data link. The
         // service expects this link name to resolve to a UplinkPacketHandler
@@ -321,6 +340,7 @@ public class FprimeFilePacketService extends AbstractFileTransferService impleme
         this.inStreamName = config.getString("inStream", "tm_realtime");
         this.bucketName = config.getString("bucket", "fprimeFilesIn");
         this.fileApid = config.getInt("fileApid", DEFAULT_FILE_APID);
+        this.cfdpInStreamName = config.getString("cfdpInStream", "cfdp_in");
         this.downlinkMirrorDir = Paths.get(config.getString("downlinkMirrorDir", "/tmp/fprime-downlink"));
         this.uplinkLinkName = config.getString("uplinkLink", "UDP_TC_OUT.vc1");
         this.uplinkChunkSize = config.getInt("uplinkChunkSize", 128);
@@ -665,6 +685,9 @@ public class FprimeFilePacketService extends AbstractFileTransferService impleme
             BucketManager bm = YamcsServer.getServer().getBucketManager();
             this.bucket = getOrCreateBucket(bm, bucketName);
 
+            // Absent when CFDP is not configured; CFDP PDUs are then dropped silently.
+            this.cfdpInStream = yarch.getStream(cfdpInStreamName);
+
             this.inStream.addSubscriber(this);
 
             // --- Uplink transport resolution ---
@@ -870,6 +893,14 @@ public class FprimeFilePacketService extends AbstractFileTransferService impleme
         }
 
         int innerStart = CCSDS_PRIMARY_HEADER_LEN + FW_PACKET_DESCRIPTOR_LEN;
+        if (isCfdpPdu(bytes[innerStart])) {
+            // Svc.Ccsds.CfdpManager PDU: hand it to the YAMCS CfdpService, if configured.
+            Stream out = cfdpInStream;
+            if (out != null) {
+                out.emitTuple(new Tuple(out.getDefinition(), new Object[] { cfdpPdu(bytes) }));
+            }
+            return;
+        }
         int type = bytes[innerStart] & 0xFF;
         int seqIndex = bb.getInt(innerStart + 1);
         int payloadStart = innerStart + FILE_PACKET_HEADER_LEN;

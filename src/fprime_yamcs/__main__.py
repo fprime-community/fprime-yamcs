@@ -312,6 +312,50 @@ class YamcsParser(ParserBase):
                 "help": "SDLS security parameter index (SA) used for TM and TC. Must match the deployment's SdlsSaRouter "
                         "map entry for the AES-GCM encryptor/decryptor. Default: %(default)s",
             },
+            ("--yamcs-no-cfdp",): {
+                "dest": "yamcs_cfdp",
+                "action": "store_false",
+                "help": "Remove the YAMCS CFDP service (org.yamcs.cfdp.CfdpService) and its streams from the "
+                        "launched configuration. Default: CFDP enabled.",
+            },
+            ("--yamcs-cfdp-local-entity-id",): {
+                "action": "store",
+                "default": None,
+                "type": int,
+                "metavar": "ID",
+                "help": "CFDP entity id of YAMCS (the ground). Default: the configuration's value (100, F Prime's "
+                        "CfdpManager FileInDefaultDestEntityId).",
+            },
+            ("--yamcs-cfdp-remote-entity-id",): {
+                "action": "store",
+                "default": None,
+                "type": int,
+                "metavar": "ID",
+                "help": "CFDP entity id of the deployment's Svc.Ccsds.CfdpManager (its LocalEid parameter). "
+                        "Default: the configuration's value (42, F Prime's default).",
+            },
+            ("--yamcs-cfdp-entity-id-length",): {
+                "action": "store",
+                "default": None,
+                "type": int,
+                "choices": [1, 2, 4, 8],
+                "help": "Size in bytes of CFDP entity ids (F Prime Cfdp.EntityId). "
+                        "Default: the configuration's value (4, U32).",
+            },
+            ("--yamcs-cfdp-sequence-length",): {
+                "action": "store",
+                "default": None,
+                "type": int,
+                "choices": [1, 2, 4, 8],
+                "help": "Size in bytes of CFDP transaction sequence numbers (F Prime Cfdp.TransactionSeq). "
+                        "Default: the configuration's value (4, U32).",
+            },
+            ("--yamcs-cfdp-bucket",): {
+                "action": "store",
+                "default": None,
+                "metavar": "BUCKET",
+                "help": "YAMCS bucket that receives CFDP downlinked files. Default: the configuration's value (cfdpDown).",
+            },
         }
 
     def handle_arguments(self, args, **kwargs):
@@ -500,7 +544,62 @@ def anchor_relative_mdb_paths(instance_config: dict, base_directory: Path) -> bo
     return changed
 
 
-def construct_temporary_configuration(config_directory: Path, instances: List[str], dictionary: Path, uplink_port: int, downlink_port: int, tm_inject_port: int, realtime_only_channels: List[str], sdls_key_file: Optional[Path] = None, sdls_spi: int = 1) -> Tuple[Path, str]:
+CFDP_SERVICE_CLASS = "org.yamcs.cfdp.CfdpService"
+CFDP_SQL_FILE = "fprime-cfdp.sql"
+
+
+def configure_cfdp(instance_config: dict, base_directory: Path, enabled: bool = True,
+                   local_entity_id: Optional[int] = None, remote_entity_id: Optional[int] = None,
+                   entity_id_length: Optional[int] = None, sequence_length: Optional[int] = None,
+                   bucket: Optional[str] = None) -> None:
+    """ Apply the CFDP launcher settings to an instance configuration
+
+    Anchors relative streamConfig sqlFile paths to the base directory (YAMCS resolves them against
+    its working directory), then either removes the CFDP service and its stream file or overrides
+    the CFDP service arguments. Settings left as None keep the configuration's value.
+
+    Args:
+        instance_config: a parsed yamcs.<instance>.yaml configuration
+        base_directory: the directory relative sqlFile paths are resolved against
+        enabled: False removes the CFDP service and the CFDP stream file
+        local_entity_id: CFDP entity id of YAMCS
+        remote_entity_id: CFDP entity id of the F Prime deployment
+        entity_id_length: size in bytes of CFDP entity ids
+        sequence_length: size in bytes of CFDP transaction sequence numbers
+        bucket: bucket receiving CFDP downlinked files
+    """
+    stream_config = instance_config.get("streamConfig") or {}
+    for key in [key for key in stream_config if key.lower() == "sqlfile"]:
+        was_list = isinstance(stream_config[key], list)
+        sql_files = stream_config[key] if was_list else [stream_config[key]]
+        if not enabled:
+            sql_files = [sql_file for sql_file in sql_files if Path(sql_file).name != CFDP_SQL_FILE]
+        sql_files = [sql_file if Path(sql_file).is_absolute() else str((base_directory / sql_file).resolve())
+                     for sql_file in sql_files]
+        if not sql_files:
+            del stream_config[key]
+        else:
+            stream_config[key] = sql_files if was_list else sql_files[0]
+
+    services = instance_config.get("services") or []
+    if not enabled:
+        services[:] = [service for service in services if service.get("class", "") != CFDP_SERVICE_CLASS]
+        return
+    for service in services:
+        if service.get("class", "") != CFDP_SERVICE_CLASS:
+            continue
+        args = service.setdefault("args", {})
+        for name, value in (("entityIdLength", entity_id_length), ("sequenceNrLength", sequence_length),
+                            ("incomingBucket", bucket)):
+            if value is not None:
+                args[name] = value
+        for name, value in (("localEntities", local_entity_id), ("remoteEntities", remote_entity_id)):
+            if value is not None:
+                entities = args.setdefault(name, [{"name": "ground" if name == "localEntities" else "fprime"}])
+                entities[0]["id"] = value
+
+
+def construct_temporary_configuration(config_directory: Path, instances: List[str], dictionary: Path, uplink_port: int, downlink_port: int, tm_inject_port: int, realtime_only_channels: List[str], sdls_key_file: Optional[Path] = None, sdls_spi: int = 1, cfdp: Optional[dict] = None) -> Tuple[Path, str]:
     """ Construct a temporary YAMCS configuration directory
 
     The YAMCS configuration that ships with fprime-yamcs needs to be modified in several specific ways before running
@@ -511,6 +610,7 @@ def construct_temporary_configuration(config_directory: Path, instances: List[st
         4. Marking realtime-only telemetry channels as "do not archive" and switching the parameter
            archive to backfilling so those channels never reach the archives
         5. Optionally enabling SDLS AES-256-GCM decryption (TM) and encryption (TC) on the frame links
+        6. Anchoring the stream SQL file and applying the CFDP settings (see configure_cfdp)
     Args:
         config_directory: The YAMCS configuration directory to use as a base for the temporary configuration
         instances: A list of YAMCS instance names to consider for configuration
@@ -521,6 +621,7 @@ def construct_temporary_configuration(config_directory: Path, instances: List[st
         realtime_only_channels: Telemetry channel name patterns to keep realtime-only (not archived)
         sdls_key_file: 32-byte AES-256 key file enabling SDLS on the TM/TC frame links, or None to leave frames clear-text
         sdls_spi: SDLS security parameter index to use when sdls_key_file is set
+        cfdp: keyword arguments for configure_cfdp, or None for the configuration's CFDP settings
     Returns:
         The path to the temporary YAMCS configuration directory and the fprime identified instance
     """
@@ -603,6 +704,7 @@ def construct_temporary_configuration(config_directory: Path, instances: List[st
                 args = service.setdefault("args", {})
                 args.setdefault("realtimeFiller", {})["enabled"] = False
                 args.setdefault("backFiller", {})["automaticBackfilling"] = True
+    configure_cfdp(instance_config, yamcs_working_config_dir, **(cfdp or {}))
     with instance_path.open("w") as f:
         yaml.safe_dump(instance_config, f)
 
@@ -898,7 +1000,15 @@ def main():
         if not instances:
             raise Exception(f"No YAMCS instances found in {parsed_args.yamcs_config_dir / 'etc/yamcs.yaml'}")
 
-        yamcs_config_dir, fprime_instance = construct_temporary_configuration(parsed_args.yamcs_config_dir, instances, parsed_args.dictionary, parsed_args.udp_uplink_port, parsed_args.udp_downlink_port, parsed_args.udp_tm_inject_port, parsed_args.yamcs_realtime_only_channels, parsed_args.yamcs_sdls_key_file, parsed_args.yamcs_sdls_spi)
+        yamcs_config_dir, fprime_instance = construct_temporary_configuration(parsed_args.yamcs_config_dir, instances, parsed_args.dictionary, parsed_args.udp_uplink_port, parsed_args.udp_downlink_port, parsed_args.udp_tm_inject_port, parsed_args.yamcs_realtime_only_channels, parsed_args.yamcs_sdls_key_file, parsed_args.yamcs_sdls_spi,
+            cfdp={
+                "enabled": parsed_args.yamcs_cfdp,
+                "local_entity_id": parsed_args.yamcs_cfdp_local_entity_id,
+                "remote_entity_id": parsed_args.yamcs_cfdp_remote_entity_id,
+                "entity_id_length": parsed_args.yamcs_cfdp_entity_id_length,
+                "sequence_length": parsed_args.yamcs_cfdp_sequence_length,
+                "bucket": parsed_args.yamcs_cfdp_bucket,
+            })
         parsed_args.yamcs_config_dir = yamcs_config_dir
         if parsed_args.yamcs_events_instance is None:
             parsed_args.yamcs_events_instance = fprime_instance

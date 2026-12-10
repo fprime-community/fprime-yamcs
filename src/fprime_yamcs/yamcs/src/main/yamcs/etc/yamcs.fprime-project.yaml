@@ -58,6 +58,25 @@ services:
       downloadTimeoutMs: 8000
       uplinkChunkSize: ${FPRIME_UPLINK_CHUNK_SIZE:512}
       downlinkMirrorDir: ${FPRIME_DOWNLINK_DIR:/tmp/runner/fprime-downlink}
+  # CFDP with Svc.Ccsds.CfdpManager. Its PDUs share APID 3 with Fw::FilePacket:
+  # FprimeFilePacketService splits the two on the first payload byte and feeds cfdp_in.
+  # The launcher's --yamcs-cfdp-* arguments override the ids, lengths and bucket below;
+  # --yamcs-no-cfdp removes this service and the fprime-cfdp.sql streams.
+  - class: org.yamcs.cfdp.CfdpService
+    args:
+      inStream: cfdp_in
+      outStream: cfdp_out
+      incomingBucket: cfdpDown
+      entityIdLength: 4
+      sequenceNrLength: 4
+      localEntities:
+        - name: ground
+          id: 100
+      remoteEntities:
+        - name: fprime
+          id: 42
+      receiverFaultHandlers:
+        AckLimitReached: suspend
       
 dataLinks:
   - name: UDP_TM_IN
@@ -114,6 +133,10 @@ streamConfig:
   event: ["events_realtime", "events_dump"]
   param: ["pp_realtime", "pp_dump", "sys_param", "proc_param"]
   parameterAlarm: ["alarms_realtime"]
-  tc:
+  # Upper-case on purpose: the launcher rewrites this file with sorted keys and streams
+  # are created in key order, so TC must sort before the sqlFile that inserts into tc_realtime.
+  TC:
     - name: "tc_realtime"
       processor: "realtime"
+  # Relative to this configuration directory; anchored by the launcher
+  sqlFile: etc/fprime-cfdp.sql

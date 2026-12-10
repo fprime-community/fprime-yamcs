@@ -23,6 +23,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import pytest
+import yaml
 
 from fprime_gds.executables.apps import CustomDataHandlers, GdsApp, GdsFunction, GdsStandardApp
 from fprime_gds.executables.cli import ParserBase
@@ -37,6 +38,7 @@ from fprime_yamcs.__main__ import (
     check_comm_bridge_ports,
     check_communication_selection,
     comm_bridge_arguments,
+    configure_cfdp,
     gds_plugin_classes,
     get_dictionary_constant,
     launch_comm_bridge,
@@ -153,6 +155,86 @@ class TestAnchorRelativeMdbPaths:
 
     def test_no_mdb_section(self, tmp_path):
         assert anchor_relative_mdb_paths({}, tmp_path) is False
+
+
+SHIPPED_CONFIG = Path(main_module.__file__).parent / "yamcs" / "src" / "main" / "yamcs"
+CFDP_CLASS = "org.yamcs.cfdp.CfdpService"
+
+
+def shipped_instance_config():
+    """The instance configuration shipped with fprime-yamcs"""
+    return yaml.safe_load((SHIPPED_CONFIG / "etc" / "yamcs.fprime-project.yaml").read_text())
+
+
+def cfdp_args(config):
+    """Arguments of the CFDP service of a configuration"""
+    return [service for service in config["services"] if service.get("class") == CFDP_CLASS][0]["args"]
+
+
+class TestConfigureCfdp:
+    """configure_cfdp anchors the stream SQL file and applies the --yamcs-cfdp-* settings"""
+
+    def test_shipped_defaults_match_fprime(self, tmp_path):
+        config = shipped_instance_config()
+        configure_cfdp(config, tmp_path)
+        args = cfdp_args(config)
+        assert args["inStream"] == "cfdp_in" and args["outStream"] == "cfdp_out"
+        assert args["entityIdLength"] == 4 and args["sequenceNrLength"] == 4
+        assert args["incomingBucket"] == "cfdpDown"
+        assert args["localEntities"] == [{"name": "ground", "id": 100}]
+        assert args["remoteEntities"] == [{"name": "fprime", "id": 42}]
+
+    def test_shipped_sql_file_anchored_and_present(self, tmp_path):
+        config = shipped_instance_config()
+        configure_cfdp(config, SHIPPED_CONFIG)
+        sql_file = Path(config["streamConfig"]["sqlFile"])
+        assert sql_file.is_absolute() and sql_file.is_file()
+        sql = sql_file.read_text()
+        assert "create stream cfdp_in" in sql and "create stream cfdp_out" in sql
+        assert "insert into tc_realtime" in sql
+
+    def test_tc_stream_created_before_sql_file(self, tmp_path):
+        """The launcher dumps sorted keys; the SQL file inserts into tc_realtime"""
+        config = shipped_instance_config()
+        configure_cfdp(config, tmp_path)
+        keys = list(yaml.safe_load(yaml.safe_dump(config))["streamConfig"])
+        tc_key = [key for key in keys if key.lower() == "tc"][0]
+        assert keys.index(tc_key) < keys.index("sqlFile")
+
+    def test_file_packet_service_unchanged(self, tmp_path):
+        config = shipped_instance_config()
+        configure_cfdp(config, tmp_path)
+        file_services = [service for service in config["services"]
+                         if service.get("class", "").endswith("FprimeFilePacketService")]
+        assert len(file_services) == 1 and file_services[0]["args"]["fileApid"] == 3
+
+    def test_overrides(self, tmp_path):
+        config = shipped_instance_config()
+        configure_cfdp(config, tmp_path, local_entity_id=7, remote_entity_id=9, entity_id_length=2,
+                       sequence_length=8, bucket="products")
+        args = cfdp_args(config)
+        assert args["localEntities"][0] == {"name": "ground", "id": 7}
+        assert args["remoteEntities"][0] == {"name": "fprime", "id": 9}
+        assert args["entityIdLength"] == 2 and args["sequenceNrLength"] == 8
+        assert args["incomingBucket"] == "products"
+
+    def test_disabled_removes_service_and_sql_file(self, tmp_path):
+        config = shipped_instance_config()
+        configure_cfdp(config, tmp_path, enabled=False)
+        assert not [service for service in config["services"] if service.get("class") == CFDP_CLASS]
+        assert "sqlFile" not in config["streamConfig"]
+
+    def test_disabled_keeps_other_sql_files(self, tmp_path):
+        config = {"streamConfig": {"sqlFile": ["etc/fprime-cfdp.sql", "etc/mine.sql"]}, "services": []}
+        configure_cfdp(config, tmp_path, enabled=False)
+        assert config["streamConfig"]["sqlFile"] == [str((tmp_path / "etc/mine.sql").resolve())]
+
+    def test_configuration_without_cfdp_untouched(self, tmp_path):
+        config = {"services": [{"class": "org.yamcs.archive.ReplayServer"}], "streamConfig": {"tm": ["tm_realtime"]}}
+        expected = yaml.safe_load(yaml.safe_dump(config))
+        configure_cfdp(config, tmp_path, local_entity_id=7)
+        assert config == expected
+        configure_cfdp({}, tmp_path)
 
 
 def parse_comm_args(*argv):
@@ -560,3 +642,24 @@ class TestWaitForYamcs:
             assert self.wait([]).call_count == 0
         assert "launching GDS plugins anyway" in capsys.readouterr().err
 
+
+class TestCfdpArguments:
+    """--yamcs-cfdp-* arguments default to the configuration's values"""
+
+    def test_defaults(self):
+        args = parse_comm_args()
+        assert args.yamcs_cfdp is True
+        assert args.yamcs_cfdp_local_entity_id is None and args.yamcs_cfdp_remote_entity_id is None
+        assert args.yamcs_cfdp_entity_id_length is None and args.yamcs_cfdp_sequence_length is None
+        assert args.yamcs_cfdp_bucket is None
+
+    def test_overrides(self):
+        args = parse_comm_args("--yamcs-cfdp-local-entity-id", "7", "--yamcs-cfdp-remote-entity-id", "9",
+                               "--yamcs-cfdp-entity-id-length", "2", "--yamcs-cfdp-sequence-length", "8",
+                               "--yamcs-cfdp-bucket", "products")
+        assert (args.yamcs_cfdp_local_entity_id, args.yamcs_cfdp_remote_entity_id) == (7, 9)
+        assert (args.yamcs_cfdp_entity_id_length, args.yamcs_cfdp_sequence_length) == (2, 8)
+        assert args.yamcs_cfdp_bucket == "products"
+
+    def test_no_cfdp(self):
+        assert parse_comm_args("--yamcs-no-cfdp").yamcs_cfdp is False
