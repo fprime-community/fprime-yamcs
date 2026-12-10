@@ -60,8 +60,7 @@ services:
       downlinkMirrorDir: ${FPRIME_DOWNLINK_DIR:/tmp/runner/fprime-downlink}
   # CFDP with Svc.Ccsds.CfdpManager. Its PDUs share APID 3 with Fw::FilePacket:
   # FprimeFilePacketService splits the two on the first payload byte and feeds cfdp_in.
-  # The launcher's --yamcs-cfdp-* arguments override the ids, lengths and bucket below;
-  # --yamcs-no-cfdp removes this service and the fprime-cfdp.sql streams.
+  # The launcher's --yamcs-cfdp-* arguments override the ids, lengths and bucket below.
   - class: org.yamcs.cfdp.CfdpService
     args:
       inStream: cfdp_in
