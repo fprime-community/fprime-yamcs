@@ -312,12 +312,6 @@ class YamcsParser(ParserBase):
                 "help": "SDLS security parameter index (SA) used for TM and TC. Must match the deployment's SdlsSaRouter "
                         "map entry for the AES-GCM encryptor/decryptor. Default: %(default)s",
             },
-            ("--yamcs-no-cfdp",): {
-                "dest": "yamcs_cfdp",
-                "action": "store_false",
-                "help": "Remove the YAMCS CFDP service (org.yamcs.cfdp.CfdpService) and its streams from the "
-                        "launched configuration. Default: CFDP enabled.",
-            },
             ("--yamcs-cfdp-local-entity-id",): {
                 "action": "store",
                 "default": None,
@@ -545,23 +539,20 @@ def anchor_relative_mdb_paths(instance_config: dict, base_directory: Path) -> bo
 
 
 CFDP_SERVICE_CLASS = "org.yamcs.cfdp.CfdpService"
-CFDP_SQL_FILE = "fprime-cfdp.sql"
 
 
-def configure_cfdp(instance_config: dict, base_directory: Path, enabled: bool = True,
+def configure_cfdp(instance_config: dict, base_directory: Path,
                    local_entity_id: Optional[int] = None, remote_entity_id: Optional[int] = None,
                    entity_id_length: Optional[int] = None, sequence_length: Optional[int] = None,
                    bucket: Optional[str] = None) -> None:
     """ Apply the CFDP launcher settings to an instance configuration
 
     Anchors relative streamConfig sqlFile paths to the base directory (YAMCS resolves them against
-    its working directory), then either removes the CFDP service and its stream file or overrides
-    the CFDP service arguments. Settings left as None keep the configuration's value.
+    its working directory), then overrides the CFDP service arguments. Settings left as None keep the configuration's value.
 
     Args:
         instance_config: a parsed yamcs.<instance>.yaml configuration
         base_directory: the directory relative sqlFile paths are resolved against
-        enabled: False removes the CFDP service and the CFDP stream file
         local_entity_id: CFDP entity id of YAMCS
         remote_entity_id: CFDP entity id of the F Prime deployment
         entity_id_length: size in bytes of CFDP entity ids
@@ -572,19 +563,11 @@ def configure_cfdp(instance_config: dict, base_directory: Path, enabled: bool = 
     for key in [key for key in stream_config if key.lower() == "sqlfile"]:
         was_list = isinstance(stream_config[key], list)
         sql_files = stream_config[key] if was_list else [stream_config[key]]
-        if not enabled:
-            sql_files = [sql_file for sql_file in sql_files if Path(sql_file).name != CFDP_SQL_FILE]
         sql_files = [sql_file if Path(sql_file).is_absolute() else str((base_directory / sql_file).resolve())
                      for sql_file in sql_files]
-        if not sql_files:
-            del stream_config[key]
-        else:
-            stream_config[key] = sql_files if was_list else sql_files[0]
+        stream_config[key] = sql_files if was_list else sql_files[0]
 
     services = instance_config.get("services") or []
-    if not enabled:
-        services[:] = [service for service in services if service.get("class", "") != CFDP_SERVICE_CLASS]
-        return
     for service in services:
         if service.get("class", "") != CFDP_SERVICE_CLASS:
             continue
@@ -1002,7 +985,6 @@ def main():
 
         yamcs_config_dir, fprime_instance = construct_temporary_configuration(parsed_args.yamcs_config_dir, instances, parsed_args.dictionary, parsed_args.udp_uplink_port, parsed_args.udp_downlink_port, parsed_args.udp_tm_inject_port, parsed_args.yamcs_realtime_only_channels, parsed_args.yamcs_sdls_key_file, parsed_args.yamcs_sdls_spi,
             cfdp={
-                "enabled": parsed_args.yamcs_cfdp,
                 "local_entity_id": parsed_args.yamcs_cfdp_local_entity_id,
                 "remote_entity_id": parsed_args.yamcs_cfdp_remote_entity_id,
                 "entity_id_length": parsed_args.yamcs_cfdp_entity_id_length,

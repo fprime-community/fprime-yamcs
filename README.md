@@ -176,9 +176,12 @@ This is to allow for automatic dictionary generation. Users declining this servi
 
 ## CFDP
 
-CFDP is on by default: the shipped configuration runs the YAMCS `org.yamcs.cfdp.CfdpService` (class 1 and
-class 2, both directions) next to `FprimeFilePacketService`, for deployments that have `Svc.Ccsds.CfdpManager`
-(e.g. the `FileHandlingCfdp` subtopology). A deployment without it is unaffected.
+The shipped configuration runs the YAMCS `org.yamcs.cfdp.CfdpService` (class 1 and class 2, both directions)
+next to `FprimeFilePacketService`, for deployments that have `Svc.Ccsds.CfdpManager` (e.g. the `FileHandlingCfdp`
+subtopology). On a deployment without `CfdpManager` the CFDP service is idle: the file-transfer view still lists
+it, and F Prime file packets use `FprimeFilePacketService`. A CFDP upload started there delivers nothing:
+`Svc.FileUplink` reports a `DecodeError` for each PDU, a class 2 transfer fails with `ACK_LIMIT_REACHED`, and a
+class 1 transfer is shown as completed because it is unacknowledged.
 
 `CfdpManager` sends and receives its PDUs on the same APID (3) and packet descriptor as `Fw::FilePacket`
 (`Svc.FileUplink`/`Svc.FileDownlink`). The first byte after the descriptor tells them apart: a file packet type
@@ -195,7 +198,6 @@ The defaults match F Prime's; override them to match the deployment:
 | `--yamcs-cfdp-entity-id-length` | `4` | size of `Cfdp.EntityId` (`CfdpCfg.fpp`, `U32`) |
 | `--yamcs-cfdp-sequence-length` | `4` | size of `Cfdp.TransactionSeq` (`CfdpCfg.fpp`, `U32`) |
 | `--yamcs-cfdp-bucket` | `cfdpDown` | YAMCS bucket receiving downlinked files |
-| `--yamcs-no-cfdp` | | removes the CFDP service and its streams |
 
 Anything else (timers, fault handlers, more entities) is set in the `CfdpService` arguments of a copy of the
 configuration passed with `--yamcs-config-dir`. The arguments above apply to a custom configuration only when

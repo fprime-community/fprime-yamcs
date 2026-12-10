@@ -218,17 +218,6 @@ class TestConfigureCfdp:
         assert args["entityIdLength"] == 2 and args["sequenceNrLength"] == 8
         assert args["incomingBucket"] == "products"
 
-    def test_disabled_removes_service_and_sql_file(self, tmp_path):
-        config = shipped_instance_config()
-        configure_cfdp(config, tmp_path, enabled=False)
-        assert not [service for service in config["services"] if service.get("class") == CFDP_CLASS]
-        assert "sqlFile" not in config["streamConfig"]
-
-    def test_disabled_keeps_other_sql_files(self, tmp_path):
-        config = {"streamConfig": {"sqlFile": ["etc/fprime-cfdp.sql", "etc/mine.sql"]}, "services": []}
-        configure_cfdp(config, tmp_path, enabled=False)
-        assert config["streamConfig"]["sqlFile"] == [str((tmp_path / "etc/mine.sql").resolve())]
-
     def test_configuration_without_cfdp_untouched(self, tmp_path):
         config = {"services": [{"class": "org.yamcs.archive.ReplayServer"}], "streamConfig": {"tm": ["tm_realtime"]}}
         expected = yaml.safe_load(yaml.safe_dump(config))
@@ -648,7 +637,6 @@ class TestCfdpArguments:
 
     def test_defaults(self):
         args = parse_comm_args()
-        assert args.yamcs_cfdp is True
         assert args.yamcs_cfdp_local_entity_id is None and args.yamcs_cfdp_remote_entity_id is None
         assert args.yamcs_cfdp_entity_id_length is None and args.yamcs_cfdp_sequence_length is None
         assert args.yamcs_cfdp_bucket is None
@@ -660,6 +648,3 @@ class TestCfdpArguments:
         assert (args.yamcs_cfdp_local_entity_id, args.yamcs_cfdp_remote_entity_id) == (7, 9)
         assert (args.yamcs_cfdp_entity_id_length, args.yamcs_cfdp_sequence_length) == (2, 8)
         assert args.yamcs_cfdp_bucket == "products"
-
-    def test_no_cfdp(self):
-        assert parse_comm_args("--yamcs-no-cfdp").yamcs_cfdp is False
