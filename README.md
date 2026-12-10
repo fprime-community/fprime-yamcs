@@ -272,6 +272,21 @@ jar, then entry-point discovered jars, then `--yamcs-plugin-jars` values:
 my_plugin = "my_package:PLUGIN_JAR"
 ```
 
+## Vector Types
+
+F Prime vectors nested in other types (struct members, array elements, vector elements) are converted by `fprime-xtce`
+to aggregates of `size` and `items`. In telemetry, each `size` is decoded by `org.yamcs.mdb.FprimeVectorSizeDecoder`
+in the fprime-yamcs plugin jar, because YAMCS cannot size a telemetry array from a member of the aggregate that holds
+it. The decoder is placed in a YAMCS package as it uses YAMCS internals; it was written against YAMCS 5.14.2.
+
+The parameter `fprime_vector_size` is internal to the decoder and holds the last size decoded. The event processor and
+telemetry channel splitter decode with `fprime-gds`, and need a release of it that supports range and vector types
+([nasa/fprime-gds#393](https://github.com/nasa/fprime-gds/pull/393)).
+
+> [!WARNING]
+> A telemetry packet holding an **empty** nested vector is dropped by YAMCS 5.14.2: its parameter archive fails on an
+> empty array within a value (`BasicParameterList.addArray`). Vectors that are channels themselves may be empty.
+
 ## Packages and Licensing
 
 | Package | Contents | License |
