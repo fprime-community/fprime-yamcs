@@ -131,6 +131,36 @@ File uplink from the GDS (`fprime-cli`/test API `upload_file`) goes through the 
 > fprime_gds.common.yamcs_transport: already registered by fprime_yamcs.gds.transport` once per GDS process, which is
 > expected until fprime-gds drops its built-in.
 
+## GDS Start-Up Plugins: `gds_app` and `gds_function`
+
+`fprime-yamcs` launches the installed `fprime-gds` start-up plugins the way `fprime-gds` does: every enabled
+`gds_app` plugin runs as its own process (logging under `<logs>/<plugin name>/`) and every enabled `gds_function`
+plugin is run in the launcher process. Their options are parsed from the command line and from `fprime-gds.yml`,
+and each plugin can be turned off with its `--disable-<plugin name>` flag.
+
+The plugins are backed by YAMCS. Unless a data transport is selected explicitly (`--data-transport-selection`, or
+the deprecated `--no-zmq`), the launcher hands the plugins the [`yamcs` data transport](#gds-data-transport-plugin---data-transport-selection-yamcs)
+pointed at the server it starts: the URL comes from the HTTP port of the YAMCS configuration and the instance is the
+F Prime instance of the launch. A plugin built on the standard GDS pipeline (`GdsStandardApp`) therefore receives
+events and telemetry from, and sends commands through, YAMCS without change. `--yamcs-url` (e.g. to supply
+credentials), `--yamcs-instance` and `--yamcs-processor` override what the launcher supplies.
+
+```
+fprime-yamcs --yamcs-url http://operator:secret@127.0.0.1:8090 ...
+```
+
+Plugins using the standard pipeline and `gds_function` plugins are started once the YAMCS instance is running;
+other `gds_app` plugins are started immediately. The plugins receive the launcher's argument namespace, including the
+selected communication adapter and its options: a plugin placed in the communication path (e.g. the `link-emulator`
+plugin of `fprime-link-emulator`) finds the TCP server of `fprime-comm-bridge` where it finds the one of `fprime-gds`.
+
+> [!NOTE]
+> Backing plugins with YAMCS needs an `fprime-gds` with the `data_transport` plugin category
+> ([nasa/fprime-gds#386](https://github.com/nasa/fprime-gds/pull/386), merged; in the 4.4.2 pre-releases, not in
+> 4.4.1). On an earlier `fprime-gds`, plugins built on the standard pipeline are not launched (a warning names them)
+> and other `gds_app` / `gds_function` plugins are launched without a data transport. The built-in
+> `custom-data-handlers-app` of `fprime-gds` is only launched when a `data_handler` plugin is installed.
+
 ## Configuration 
 
 YAMCS is powerful and has many configuration properties. `fprime-yamcs` requires one instance of YAMCS defined in the configuration to have the following MDB:
@@ -143,6 +173,37 @@ mdb:
 ```
 
 This is to allow for automatic dictionary generation. Users declining this service must specify: `--no-convert-dictionary`.
+
+## CFDP
+
+The shipped configuration runs the YAMCS `org.yamcs.cfdp.CfdpService` (class 1 and class 2, both directions)
+next to `FprimeFilePacketService`, for deployments that have `Svc.Ccsds.CfdpManager` (e.g. the `FileHandlingCfdp`
+subtopology). On a deployment without `CfdpManager` the CFDP service is idle: the file-transfer view still lists
+it, and F Prime file packets use `FprimeFilePacketService`. A CFDP upload started there delivers nothing:
+`Svc.FileUplink` reports a `DecodeError` for each PDU, a class 2 transfer fails with `ACK_LIMIT_REACHED`, and a
+class 1 transfer is shown as completed because it is unacknowledged.
+
+`CfdpManager` sends and receives its PDUs on the same APID (3) and packet descriptor as `Fw::FilePacket`
+(`Svc.FileUplink`/`Svc.FileDownlink`). The first byte after the descriptor tells them apart: a file packet type
+is 0..3, a CFDP PDU starts with the version bits `001` (`0x20` or above). `FprimeFilePacketService` handles the
+file packets and passes the PDUs to the `cfdp_in` stream; PDUs from YAMCS leave through `cfdp_out` into
+`tc_realtime` (`etc/fprime-cfdp.sql`). Both services appear in the YAMCS file-transfer view.
+
+The defaults match F Prime's; override them to match the deployment:
+
+| Argument | Default | F Prime counterpart |
+| --- | --- | --- |
+| `--yamcs-cfdp-remote-entity-id` | `42` | `CfdpManager` parameter `LocalEid` |
+| `--yamcs-cfdp-local-entity-id` | `100` | the destination entity the deployment sends to (`FileInDefaultDestEntityId`, command arguments) |
+| `--yamcs-cfdp-entity-id-length` | `4` | size of `Cfdp.EntityId` (`CfdpCfg.fpp`, `U32`) |
+| `--yamcs-cfdp-sequence-length` | `4` | size of `Cfdp.TransactionSeq` (`CfdpCfg.fpp`, `U32`) |
+| `--yamcs-cfdp-bucket` | `cfdpDown` | YAMCS bucket receiving downlinked files |
+
+Anything else (timers, fault handlers, more entities) is set in the `CfdpService` arguments of a copy of the
+configuration passed with `--yamcs-config-dir`. The arguments above apply to a custom configuration only when
+it has a `CfdpService`; a relative `streamConfig` `sqlFile` is resolved against the configuration directory.
+`tc_realtime` must be created before the SQL file is loaded: the launcher rewrites the configuration with
+sorted keys, so the shipped configuration spells the stream type `TC`.
 
 ## SDLS Encryption (AES-256-GCM)
 

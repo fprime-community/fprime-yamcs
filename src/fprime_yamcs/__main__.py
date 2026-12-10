@@ -20,6 +20,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 """
 import atexit
+import copy
 import fnmatch
 import os
 import json
@@ -29,6 +30,7 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.error
 import urllib.request
 import webbrowser
 
@@ -39,7 +41,8 @@ from typing import Any, Dict, List, Optional, Tuple
 from pathlib import Path
 
 from fprime_gds.executables.cli import ConfigDrivenParser, DictionaryParser, BinaryDeployment, LogDeployParser, ParserBase, PluginArgumentParser
-from fprime_gds.executables.run_deployment import BASE_MODULE_ARGUMENTS, app_connection, launch_app, launch_process
+from fprime_gds.executables.apps import CustomDataHandlers, GdsStandardApp
+from fprime_gds.executables.run_deployment import BASE_MODULE_ARGUMENTS, app_connection, launch_app, launch_plugin, launch_process
 from fprime_gds.plugin.system import Plugins
 
 from fprime_gds.common.communication.bridge import DEFAULT_COMMUNICATION, DEFAULT_FRAMING
@@ -65,8 +68,17 @@ DIRECT_COMMUNICATION_SELECTIONS = {"udp", "none"}
 BRIDGE_GROUND_SELECTION = BRIDGE_GROUND_ADAPTER.get_name()
 BRIDGE_GROUND_OPTION_PREFIX = f"--{BRIDGE_GROUND_SELECTION}-"
 
-# The launcher only selects the communication adapter; framing is fixed to the bridge default
-LAUNCHER_PLUGIN_CATEGORIES = ["communication"]
+# The bridge only takes the communication adapter from the launcher; framing is fixed to the bridge default
+BRIDGE_PLUGIN_CATEGORIES = ["communication"]
+# Start-up plugins launched alongside YAMCS, as fprime-gds launches them
+GDS_PLUGIN_CATEGORIES = ["gds_app", "gds_function"]
+LAUNCHER_PLUGIN_CATEGORIES = BRIDGE_PLUGIN_CATEGORIES + GDS_PLUGIN_CATEGORIES
+
+# fprime-gds plugin category and selection backing the standard GDS pipeline of the plugins with YAMCS
+DATA_TRANSPORT_CATEGORY = "data_transport"
+YAMCS_DATA_TRANSPORT = "yamcs"
+YAMCS_READY_POLL_SECONDS = 1
+YAMCS_READY_TIMEOUT_SECONDS = 120
 
 
 def sdls_encryption_config(key_file: Path, spi: int) -> Dict[str, Any]:
@@ -171,7 +183,7 @@ def comm_bridge_arguments(parsed_args) -> List[str]:
         argument list for fprime-comm-bridge
     """
     communication_arguments = without_options(
-        PluginArgumentParser(Plugins(LAUNCHER_PLUGIN_CATEGORIES)).reproduce_cli_args(parsed_args),
+        PluginArgumentParser(Plugins(BRIDGE_PLUGIN_CATEGORIES)).reproduce_cli_args(parsed_args),
         BRIDGE_GROUND_OPTION_PREFIX,
     )
     return communication_arguments + [
@@ -299,6 +311,44 @@ class YamcsParser(ParserBase):
                 "type": int,
                 "help": "SDLS security parameter index (SA) used for TM and TC. Must match the deployment's SdlsSaRouter "
                         "map entry for the AES-GCM encryptor/decryptor. Default: %(default)s",
+            },
+            ("--yamcs-cfdp-local-entity-id",): {
+                "action": "store",
+                "default": None,
+                "type": int,
+                "metavar": "ID",
+                "help": "CFDP entity id of YAMCS (the ground). Default: the configuration's value (100, F Prime's "
+                        "CfdpManager FileInDefaultDestEntityId).",
+            },
+            ("--yamcs-cfdp-remote-entity-id",): {
+                "action": "store",
+                "default": None,
+                "type": int,
+                "metavar": "ID",
+                "help": "CFDP entity id of the deployment's Svc.Ccsds.CfdpManager (its LocalEid parameter). "
+                        "Default: the configuration's value (42, F Prime's default).",
+            },
+            ("--yamcs-cfdp-entity-id-length",): {
+                "action": "store",
+                "default": None,
+                "type": int,
+                "choices": [1, 2, 4, 8],
+                "help": "Size in bytes of CFDP entity ids (F Prime Cfdp.EntityId). "
+                        "Default: the configuration's value (4, U32).",
+            },
+            ("--yamcs-cfdp-sequence-length",): {
+                "action": "store",
+                "default": None,
+                "type": int,
+                "choices": [1, 2, 4, 8],
+                "help": "Size in bytes of CFDP transaction sequence numbers (F Prime Cfdp.TransactionSeq). "
+                        "Default: the configuration's value (4, U32).",
+            },
+            ("--yamcs-cfdp-bucket",): {
+                "action": "store",
+                "default": None,
+                "metavar": "BUCKET",
+                "help": "YAMCS bucket that receives CFDP downlinked files. Default: the configuration's value (cfdpDown).",
             },
         }
 
@@ -488,7 +538,51 @@ def anchor_relative_mdb_paths(instance_config: dict, base_directory: Path) -> bo
     return changed
 
 
-def construct_temporary_configuration(config_directory: Path, instances: List[str], dictionary: Path, uplink_port: int, downlink_port: int, tm_inject_port: int, realtime_only_channels: List[str], sdls_key_file: Optional[Path] = None, sdls_spi: int = 1) -> Tuple[Path, str]:
+CFDP_SERVICE_CLASS = "org.yamcs.cfdp.CfdpService"
+
+
+def configure_cfdp(instance_config: dict, base_directory: Path,
+                   local_entity_id: Optional[int] = None, remote_entity_id: Optional[int] = None,
+                   entity_id_length: Optional[int] = None, sequence_length: Optional[int] = None,
+                   bucket: Optional[str] = None) -> None:
+    """ Apply the CFDP launcher settings to an instance configuration
+
+    Anchors relative streamConfig sqlFile paths to the base directory (YAMCS resolves them against
+    its working directory), then overrides the CFDP service arguments. Settings left as None keep the configuration's value.
+
+    Args:
+        instance_config: a parsed yamcs.<instance>.yaml configuration
+        base_directory: the directory relative sqlFile paths are resolved against
+        local_entity_id: CFDP entity id of YAMCS
+        remote_entity_id: CFDP entity id of the F Prime deployment
+        entity_id_length: size in bytes of CFDP entity ids
+        sequence_length: size in bytes of CFDP transaction sequence numbers
+        bucket: bucket receiving CFDP downlinked files
+    """
+    stream_config = instance_config.get("streamConfig") or {}
+    for key in [key for key in stream_config if key.lower() == "sqlfile"]:
+        was_list = isinstance(stream_config[key], list)
+        sql_files = stream_config[key] if was_list else [stream_config[key]]
+        sql_files = [sql_file if Path(sql_file).is_absolute() else str((base_directory / sql_file).resolve())
+                     for sql_file in sql_files]
+        stream_config[key] = sql_files if was_list else sql_files[0]
+
+    services = instance_config.get("services") or []
+    for service in services:
+        if service.get("class", "") != CFDP_SERVICE_CLASS:
+            continue
+        args = service.setdefault("args", {})
+        for name, value in (("entityIdLength", entity_id_length), ("sequenceNrLength", sequence_length),
+                            ("incomingBucket", bucket)):
+            if value is not None:
+                args[name] = value
+        for name, value in (("localEntities", local_entity_id), ("remoteEntities", remote_entity_id)):
+            if value is not None:
+                entities = args.setdefault(name, [{"name": "ground" if name == "localEntities" else "fprime"}])
+                entities[0]["id"] = value
+
+
+def construct_temporary_configuration(config_directory: Path, instances: List[str], dictionary: Path, uplink_port: int, downlink_port: int, tm_inject_port: int, realtime_only_channels: List[str], sdls_key_file: Optional[Path] = None, sdls_spi: int = 1, cfdp: Optional[dict] = None) -> Tuple[Path, str]:
     """ Construct a temporary YAMCS configuration directory
 
     The YAMCS configuration that ships with fprime-yamcs needs to be modified in several specific ways before running
@@ -499,6 +593,7 @@ def construct_temporary_configuration(config_directory: Path, instances: List[st
         4. Marking realtime-only telemetry channels as "do not archive" and switching the parameter
            archive to backfilling so those channels never reach the archives
         5. Optionally enabling SDLS AES-256-GCM decryption (TM) and encryption (TC) on the frame links
+        6. Anchoring the stream SQL file and applying the CFDP settings (see configure_cfdp)
     Args:
         config_directory: The YAMCS configuration directory to use as a base for the temporary configuration
         instances: A list of YAMCS instance names to consider for configuration
@@ -509,6 +604,7 @@ def construct_temporary_configuration(config_directory: Path, instances: List[st
         realtime_only_channels: Telemetry channel name patterns to keep realtime-only (not archived)
         sdls_key_file: 32-byte AES-256 key file enabling SDLS on the TM/TC frame links, or None to leave frames clear-text
         sdls_spi: SDLS security parameter index to use when sdls_key_file is set
+        cfdp: keyword arguments for configure_cfdp, or None for the configuration's CFDP settings
     Returns:
         The path to the temporary YAMCS configuration directory and the fprime identified instance
     """
@@ -591,6 +687,7 @@ def construct_temporary_configuration(config_directory: Path, instances: List[st
                 args = service.setdefault("args", {})
                 args.setdefault("realtimeFiller", {})["enabled"] = False
                 args.setdefault("backFiller", {})["automaticBackfilling"] = True
+    configure_cfdp(instance_config, yamcs_working_config_dir, **(cfdp or {}))
     with instance_path.open("w") as f:
         yaml.safe_dump(instance_config, f)
 
@@ -715,6 +812,137 @@ def launch_yamcs_maven(parsed_args, environment, jvm_args, plugin_jars, reason: 
                           env=environment)
 
 
+def supports_data_transport() -> bool:
+    """ True when the installed fprime-gds has the data_transport plugin category (nasa/fprime-gds#386) """
+    return DATA_TRANSPORT_CATEGORY in Plugins.get_all_categories()
+
+
+def gds_plugin_classes(category: str) -> list:
+    """ Bound classes of the enabled start-up plugins of a category that the launcher starts
+
+    fprime-gds's built-in custom-data-handlers-app only hosts data_handler plugins, so it is left out when none is
+    installed. Without the data_transport category the standard GDS pipeline cannot be backed by YAMCS, so plugins
+    built on it (GdsStandardApp) are left out with a warning.
+
+    Args:
+        category: "gds_app" or "gds_function"
+    Returns:
+        list of plugin classes bound to their arguments
+    """
+    selected = []
+    for bound_class in Plugins.system().get_feature_classes(category):
+        plugin_class = getattr(bound_class, "func", bound_class)
+        if plugin_class is CustomDataHandlers and not Plugins(["data_handler"]).get_plugins("data_handler"):
+            continue
+        if issubclass(plugin_class, GdsStandardApp) and not supports_data_transport():
+            print(f"[WARNING] Not launching {category} plugin '{plugin_name(plugin_class)}': it uses the standard GDS "
+                  f"pipeline, which needs an fprime-gds with the {DATA_TRANSPORT_CATEGORY} plugin category to read "
+                  "from YAMCS.", file=sys.stderr)
+            continue
+        selected.append(bound_class)
+    return selected
+
+
+def plugin_name(plugin_class) -> str:
+    """ Name of a plugin class: get_name() when implemented, else the class name """
+    return getattr(plugin_class, "get_name", lambda: plugin_class.__name__)()
+
+
+def plugin_namespace(parsed_args):
+    """ Build the namespace handed to the start-up plugins, with YAMCS as the backing data transport
+
+    The namespace is the launcher's own (communication adapter selection and options, dictionary, logs, ...) plus
+    the data transport: unless another transport was selected explicitly, `yamcs` is selected and pointed at the
+    YAMCS server and instance of this launch. `--yamcs-url`, `--yamcs-instance` and `--yamcs-processor` given by the
+    user are kept. The transport is then bound as fprime-gds does (connection_transport, connection_uri), so a
+    plugin built on the standard GDS pipeline reads from and commands through YAMCS unchanged.
+
+    Args:
+        parsed_args: parsed argument namespace
+    Returns:
+        copy of the namespace for the plugins
+    """
+    namespace = copy.copy(parsed_args)
+    if not supports_data_transport():
+        return namespace
+    from fprime_gds.executables.cli import MiddleWareParser
+    from fprime_yamcs.gds.transport import YamcsClient
+
+    if getattr(namespace, "zmq", True) and getattr(namespace, f"{DATA_TRANSPORT_CATEGORY}_selection", None) is None:
+        namespace.data_transport_selection = YAMCS_DATA_TRANSPORT
+        if getattr(namespace, "yamcs_url", None) in (None, YamcsClient.DEFAULT_URL):
+            namespace.yamcs_url = yamcs_web_url(parsed_args.yamcs_config_dir).rstrip("/")
+        if getattr(namespace, "yamcs_instance", None) is None and parsed_args.yamcs_events_instance is not None:
+            namespace.yamcs_instance = str(parsed_args.yamcs_events_instance)
+    return MiddleWareParser().handle_arguments(namespace, client=True)
+
+
+def wait_for_yamcs(namespace, yamcs_process):
+    """ Block until the YAMCS instance the plugins connect to is running
+
+    The yamcs data transport fails to connect before the instance runs, so the plugins using it are started after
+    it. A server that demands authentication is taken as running; after YAMCS_READY_TIMEOUT_SECONDS the plugins are
+    launched regardless.
+
+    Args:
+        namespace: plugin namespace carrying yamcs_url and yamcs_instance
+        yamcs_process: the launched YAMCS process, whose exit ends the wait with an error
+    """
+    from fprime_yamcs.gds.transport import redact_url, split_credentials
+
+    url, _ = split_credentials(namespace.yamcs_url if "://" in namespace.yamcs_url else f"http://{namespace.yamcs_url}")
+    instances_url = f"{url.rstrip('/')}/api/instances"
+    wanted = getattr(namespace, "yamcs_instance", None)
+    print(f"[INFO] Waiting for YAMCS at {redact_url(url)} before launching GDS plugins")
+    deadline = time.monotonic() + YAMCS_READY_TIMEOUT_SECONDS
+    while time.monotonic() < deadline:
+        if yamcs_process.poll() is not None:
+            raise Exception("[ERROR] YAMCS exited before the GDS plugins could be launched.")
+        try:
+            with urllib.request.urlopen(instances_url, timeout=1) as response:
+                instances = json.load(response).get("instances", [])
+            states = {instance.get("name"): instance.get("state") for instance in instances}
+            if (states.get(wanted) if wanted is not None else next(iter(states.values()), None)) == "RUNNING":
+                return
+        except urllib.error.HTTPError as exc:
+            if exc.code in (401, 403):
+                return
+        except Exception:
+            pass
+        time.sleep(YAMCS_READY_POLL_SECONDS)
+    print(f"[WARNING] YAMCS not running after {YAMCS_READY_TIMEOUT_SECONDS} seconds; launching GDS plugins anyway.",
+          file=sys.stderr)
+
+
+def launch_gds_plugins(parsed_args, yamcs_process):
+    """ Launch the gds_app and gds_function start-up plugins, backed by YAMCS
+
+    Mirrors fprime-gds: each enabled gds_app plugin runs as its own process, each gds_function plugin is run in
+    this process. Plugins built on the standard GDS pipeline (GdsStandardApp) and gds_function plugins are started
+    once YAMCS runs; other gds_app plugins (e.g. one sitting in the communication path) are started right away.
+    Nothing happens (and YAMCS is not waited for) when there is no plugin to launch.
+
+    Args:
+        parsed_args: parsed argument namespace
+        yamcs_process: the launched YAMCS process
+    """
+    apps, functions = [gds_plugin_classes(category) for category in GDS_PLUGIN_CATEGORIES]
+    if not apps and not functions:
+        return
+    namespace = plugin_namespace(parsed_args)
+    pipeline_apps = [app for app in apps if issubclass(getattr(app, "func", app), GdsStandardApp)]
+    for app in apps:
+        if app not in pipeline_apps:
+            launch_plugin(namespace, app(namespace=namespace))
+    yamcs_backed = getattr(namespace, f"{DATA_TRANSPORT_CATEGORY}_selection", None) == YAMCS_DATA_TRANSPORT
+    if yamcs_backed and (pipeline_apps or functions):
+        wait_for_yamcs(namespace, yamcs_process)
+    for app in pipeline_apps:
+        launch_plugin(namespace, app(namespace=namespace))
+    for function in functions:
+        function().run(namespace)
+
+
 def parse_args():
     """ Parse the arguments for F Prime YAMCS"""
     argument_handlers = [
@@ -755,7 +983,14 @@ def main():
         if not instances:
             raise Exception(f"No YAMCS instances found in {parsed_args.yamcs_config_dir / 'etc/yamcs.yaml'}")
 
-        yamcs_config_dir, fprime_instance = construct_temporary_configuration(parsed_args.yamcs_config_dir, instances, parsed_args.dictionary, parsed_args.udp_uplink_port, parsed_args.udp_downlink_port, parsed_args.udp_tm_inject_port, parsed_args.yamcs_realtime_only_channels, parsed_args.yamcs_sdls_key_file, parsed_args.yamcs_sdls_spi)
+        yamcs_config_dir, fprime_instance = construct_temporary_configuration(parsed_args.yamcs_config_dir, instances, parsed_args.dictionary, parsed_args.udp_uplink_port, parsed_args.udp_downlink_port, parsed_args.udp_tm_inject_port, parsed_args.yamcs_realtime_only_channels, parsed_args.yamcs_sdls_key_file, parsed_args.yamcs_sdls_spi,
+            cfdp={
+                "local_entity_id": parsed_args.yamcs_cfdp_local_entity_id,
+                "remote_entity_id": parsed_args.yamcs_cfdp_remote_entity_id,
+                "entity_id_length": parsed_args.yamcs_cfdp_entity_id_length,
+                "sequence_length": parsed_args.yamcs_cfdp_sequence_length,
+                "bucket": parsed_args.yamcs_cfdp_bucket,
+            })
         parsed_args.yamcs_config_dir = yamcs_config_dir
         if parsed_args.yamcs_events_instance is None:
             parsed_args.yamcs_events_instance = fprime_instance
@@ -763,6 +998,7 @@ def main():
         processes = [launcher(parsed_args) for launcher in launched_bridges + launched_apps + [launch_yamcs]]
         if parsed_args.gui == "html":
             launch_browser(parsed_args)
+        launch_gds_plugins(parsed_args, processes[-1])
         print("[INFO] F Prime/YAMCS is now running. CTRL-C to shutdown all components.")
         processes[-1].wait()
     except KeyboardInterrupt:
