@@ -44,6 +44,10 @@ public class FprimeVectorSizeDecoder extends AbstractDataDecoder {
 
     public FprimeVectorSizeDecoder(CustomAlgorithm algorithm, AlgorithmExecutionContext context,
             Map<String, Object> args) {
+        if (!(args.get("parameter") instanceof String) || !(args.get("max") instanceof Number)) {
+            throw new IllegalArgumentException(
+                    "FprimeVectorSizeDecoder needs the arguments 'parameter' (name) and 'max' (number), found " + args);
+        }
         this.scratchParameterName = (String) args.get("parameter");
         this.maxSize = ((Number) args.get("max")).longValue();
     }
