@@ -40,6 +40,7 @@ from fprime_yamcs.__main__ import (
     comm_bridge_arguments,
     configure_cfdp,
     gds_plugin_classes,
+    deployment_app_launchers,
     get_dictionary_constant,
     launch_comm_bridge,
     launch_deployment_app,
@@ -350,6 +351,17 @@ class TestCommBridgeAutostart:
         with patch.object(main_module, "launch_app") as launch:
             launch_deployment_app(args)
         assert launch.call_args.args == (args, expected)
+
+    @pytest.mark.parametrize("noapp, app, launched", [
+        (False, Path("bin/Deployment"), True),
+        (True, "bin/Deployment", False),  # --no-app with an app named in fprime-gds.yml: left as text
+        (True, None, False),
+        (False, None, False),
+        (False, "", False),
+    ])
+    def test_no_app_overrides_a_named_app(self, noapp, app, launched):
+        args = Namespace(noapp=noapp, app=app)
+        assert deployment_app_launchers(args) == ([launch_deployment_app] if launched else [])
 
     def test_sdls_key_file_does_not_alter_deployment_arguments(self, tmp_path):
         """The key file configures YAMCS only; the deployment's -k comes from --application-arguments"""
