@@ -744,6 +744,21 @@ def launch_browser(parsed_args):
     threading.Thread(target=poll_and_open, daemon=True).start()
 
 
+def deployment_app_launchers(parsed_args):
+    """ Launchers of the deployment binary: none when --no-app is given or no app is named
+
+    --no-app wins over an app named on the command line or in fprime-gds.yml, as it does in fprime-gds.
+
+    Args:
+        parsed_args: parsed argument namespace
+    Return:
+        list holding launch_deployment_app, or an empty list
+    """
+    if getattr(parsed_args, "noapp", False) or not parsed_args.app:
+        return []
+    return [launch_deployment_app]
+
+
 def launch_deployment_app(parsed_args):
     """ Launch the deployment binary connecting to the selected communication adapter
 
@@ -994,7 +1009,7 @@ def main():
         parsed_args.yamcs_config_dir = yamcs_config_dir
         if parsed_args.yamcs_events_instance is None:
             parsed_args.yamcs_events_instance = fprime_instance
-        launched_apps = [launch_deployment_app] if parsed_args.app is not None else []
+        launched_apps = deployment_app_launchers(parsed_args)
         processes = [launcher(parsed_args) for launcher in launched_bridges + launched_apps + [launch_yamcs]]
         if parsed_args.gui == "html":
             launch_browser(parsed_args)
