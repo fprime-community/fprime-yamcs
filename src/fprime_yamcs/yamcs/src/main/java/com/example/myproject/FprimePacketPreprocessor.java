@@ -138,16 +138,7 @@ public class FprimePacketPreprocessor extends AbstractPacketPreprocessor {
                 }
             }
         }
-        // Weird stuff with leap seconds, see
-        // https://docs.yamcs.org/yamcs-server-manual/general/time/
-        int leapSecondsOffset = 38;
-        int timeSec = ByteBuffer.wrap(bytes).getInt(time_tag_offset) + leapSecondsOffset;
-        int timeUsec = ByteBuffer.wrap(bytes).getInt(time_tag_offset + 4); // sec is 4 bytes width
-        long packetGenerationTime = (timeSec * 1000L) + (timeUsec / 1000L);
-
-        // Our custom packets don't include a secundary header with time information.
-        // Use Yamcs-local time instead.
-        packet.setGenerationTime(packetGenerationTime);
+        packet.setGenerationTime(generationTime(bytes, time_tag_offset));
 
         // Use the full 32-bits, so that both APID and the count are included.
         // Yamcs uses this attribute to uniquely identify the packet (together with the
@@ -155,6 +146,17 @@ public class FprimePacketPreprocessor extends AbstractPacketPreprocessor {
         packet.setSequenceCount(apidseqcount);
 
         return packet;
+    }
+
+    /**
+     * Yamcs instant of the F Prime time tag at {@code offset}: U32 Unix seconds, then U32 microseconds.
+     * Yamcs applies its leap second table, see https://docs.yamcs.org/yamcs-server-manual/general/time/
+     */
+    static long generationTime(byte[] bytes, int offset) {
+        ByteBuffer buffer = ByteBuffer.wrap(bytes);
+        long seconds = Integer.toUnsignedLong(buffer.getInt(offset));
+        int useconds = buffer.getInt(offset + 4);
+        return TimeEncoding.fromUnixTime(seconds, useconds);
     }
 
 }
