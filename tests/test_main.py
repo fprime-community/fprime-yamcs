@@ -17,10 +17,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 """
 import json
-import signal
-import subprocess
 import sys
-import time
 from argparse import Namespace
 from pathlib import Path
 from unittest.mock import patch
@@ -663,33 +660,3 @@ class TestCfdpArguments:
         assert (args.yamcs_cfdp_local_entity_id, args.yamcs_cfdp_remote_entity_id) == (7, 9)
         assert (args.yamcs_cfdp_entity_id_length, args.yamcs_cfdp_sequence_length) == (2, 8)
         assert args.yamcs_cfdp_bucket == "products"
-
-
-@pytest.mark.skipif(sys.platform == "win32", reason="POSIX signals")
-@pytest.mark.parametrize("name", ["SIGTERM", "SIGHUP"])
-def test_termination_signal_runs_atexit(tmp_path, name):
-    """ A terminated launcher runs its atexit functions, which kill the launched processes """
-    marker = tmp_path / "atexit-ran"
-    ready = tmp_path / "ready"
-    script = (
-        "import atexit, pathlib, time\n"
-        "from fprime_yamcs.__main__ import exit_on_termination_signals\n"
-        f"atexit.register(lambda: pathlib.Path({str(marker)!r}).touch())\n"
-        "exit_on_termination_signals()\n"
-        f"pathlib.Path({str(ready)!r}).touch()\n"
-        "time.sleep(30)\n"
-    )
-    process = subprocess.Popen([sys.executable, "-c", script])
-    try:
-        for _ in range(100):
-            if ready.exists():
-                break
-            process.poll()
-            assert process.returncode is None
-            time.sleep(0.1)
-        signum = getattr(signal, name)
-        process.send_signal(signum)
-        assert process.wait(timeout=10) == 128 + signum
-    finally:
-        process.kill()
-    assert marker.exists()

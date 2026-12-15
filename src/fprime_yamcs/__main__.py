@@ -25,7 +25,6 @@ import fnmatch
 import os
 import json
 import shutil
-import signal
 import subprocess
 import sys
 import tempfile
@@ -959,20 +958,6 @@ def launch_gds_plugins(parsed_args, yamcs_process):
         function().run(namespace)
 
 
-def exit_on_termination_signals():
-    """ Exit through the interpreter on SIGTERM and SIGHUP
-
-    The launched processes are killed atexit, and atexit does not run when a signal's default action ends the
-    interpreter. Exiting from the handler runs it, so a terminated launcher leaves no process behind.
-    """
-    def handler(signum, _frame):
-        sys.exit(128 + signum)
-
-    for name in ("SIGTERM", "SIGHUP"):
-        if hasattr(signal, name):
-            signal.signal(getattr(signal, name), handler)
-
-
 def parse_args():
     """ Parse the arguments for F Prime YAMCS"""
     argument_handlers = [
@@ -1001,7 +986,6 @@ def main():
     This performs the argument processing, and then starts F Prime YAMCS.
     """
     parsed_args = parse_args()
-    exit_on_termination_signals()
     try:
         launched_bridges = []
         check_communication_selection(parsed_args.communication_selection)
