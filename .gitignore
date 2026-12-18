@@ -4,3 +4,4 @@ src/fprime_yamcs/yamcs/target
 src/fprime_yamcs/jars/
 dist/
 build/
+.coverage

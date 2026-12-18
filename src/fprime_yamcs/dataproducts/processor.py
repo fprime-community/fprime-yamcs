@@ -85,6 +85,7 @@ class FPrimeDataProductProcessor:
         self._download_failures = {}  # object name -> failed attempts on the current version
         self._published_revision = -1
         self._published_at = 0.0
+        self.scan_complete = False
         self._errors = {}  # error source -> text, cleared when that source next succeeds
 
         logger.info("Connecting to YAMCS at %s, instance: %s", yamcs_url, yamcs_instance)
@@ -159,6 +160,8 @@ class FPrimeDataProductProcessor:
             if size > MAX_OBJECT_SIZE:
                 logger.warning("Object %s (%d bytes) is over %d bytes, not looked at", info.name, size, MAX_OBJECT_SIZE)
             self.catalog.forget(info.name)  # a listed product re-created as something that is not one
+            self._download_failures.pop(info.name, None)
+            self._errors.pop(("download", info.name), None)
             return False
         try:
             data = self.in_bucket.download_object(info.name)
@@ -171,6 +174,7 @@ class FPrimeDataProductProcessor:
                 self._errors[("download", info.name)] = (
                     f"download of {info.name} failed {attempts} times, object ignored: {exc}")
             logger.warning("Download of %s failed (attempt %d/%d): %s", info.name, attempts, DOWNLOAD_ATTEMPTS, exc)
+            self.scan_complete = False
             return False
         self._download_failures.pop(info.name, None)
         self._errors.pop(("download", info.name), None)
@@ -183,6 +187,7 @@ class FPrimeDataProductProcessor:
 
     def scan(self, from_scan: bool) -> int:
         """List the downlink bucket, consider every new or re-created object (oldest first), drop vanished ones"""
+        self.scan_complete = False  # True once every listed object was looked at
         if not self.catalog.enabled:
             return 0
         try:
@@ -190,6 +195,7 @@ class FPrimeDataProductProcessor:
         except Exception as exc:
             logger.warning("Listing bucket %s failed: %s", self.in_bucket_name, exc)
             return 0
+        self.scan_complete = True
         objects.sort(key=lambda info: info.created.timestamp() if info.created else 0.0)
         count = 0
         for info in objects:
@@ -198,6 +204,7 @@ class FPrimeDataProductProcessor:
                     count += 1
             except Exception:  # one object must never stop the scan, at startup included
                 logger.exception("Considering object %s failed", info.name)
+                self.scan_complete = False
         present = {info.name for info in objects}
         for name in [name for name in self._seen if name not in present]:
             self._seen.pop(name, None)
@@ -276,11 +283,14 @@ class FPrimeDataProductProcessor:
             except Exception:
                 pass
         listed = self.scan(from_scan=True)
-        # What a previous run decoded for objects that are gone would never be removed otherwise
-        for name in sorted(self._published_json_names - {JSON_PREFIX + name for name in self.catalog.json_names()}):
-            logger.info("Removing %s: its data product is no longer in bucket %s", name, self.in_bucket_name)
-            self._delete_quietly(name)
-        self.catalog.remove_unowned_files()
+        if self.scan_complete:
+            # What a previous run decoded for objects that are gone would never be removed otherwise. Not after a
+            # scan that missed objects: their JSON would be taken for leftovers.
+            owned = {JSON_PREFIX + name for name in self.catalog.json_names()}
+            for name in sorted(self._published_json_names - owned):
+                logger.info("Removing %s: its data product is no longer in bucket %s", name, self.in_bucket_name)
+                self._delete_quietly(name)
+            self.catalog.remove_unowned_files()
         logger.info("Startup scan: %d data products among the objects of bucket %s", listed, self.in_bucket_name)
         self.catalog.start()
         self._publish_catalog(force=True)

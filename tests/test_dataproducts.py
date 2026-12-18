@@ -536,9 +536,20 @@ def test_processor_retries_a_failed_download_a_bounded_number_of_times(processor
     processor.catalog.request_decode("b.fdp")
     processor.catalog.decode_next(block=False)
     assert "download of a.fdp failed 3 times" in processor.last_error
-    del processor.downlink.objects["a.fdp"]
+    processor.downlink.put("a.fdp", b"x")  # re-created as an object that is not looked at
     processor.scan(from_scan=False)
     assert processor.last_error is None
+
+
+def test_processor_clears_a_download_error_when_the_download_succeeds(processor):
+    processor.downlink.put("a.fdp", make_dp())
+    processor.downlink.failing_downloads.add("a.fdp")
+    for _ in range(processor_module.DOWNLOAD_ATTEMPTS):
+        processor.scan(from_scan=False)
+    assert processor.last_error
+    processor.downlink.failing_downloads.clear()
+    processor.downlink.put("a.fdp", make_dp(seconds=SECONDS + 1))
+    assert processor.scan(from_scan=False) == 1 and processor.last_error is None
     processor.downlink.put("b.fdp", make_dp(seconds=SECONDS + 1))
     processor.downlink.failing_downloads.add("b.fdp")
     assert processor.scan(from_scan=False) == 0
@@ -672,14 +683,10 @@ def test_processor_start_restores_state_and_voids_stale_control_objects(processo
     assert sorted(processor.output.objects) == ["catalog.json", "decoded/" + JSON_NAME]
 
 
-def test_processor_start_removes_what_was_decoded_for_objects_that_are_gone(processor, monkeypatch):
-    processor.downlink.put("a.fdp", make_dp())
-    processor.scan(from_scan=False)
-    processor.catalog.request_decode("a.fdp")
-    processor.catalog.decode_next(block=False)
-    del processor.downlink.objects["a.fdp"]  # removed while the processor is down
+def restart(processor, monkeypatch, work_dir=None):
+    """A second processor on the same buckets, run through start() up to its first sleep"""
     restarted = processor_module.FPrimeDataProductProcessor("http://yamcs", "instance", str(processor.dictionary_path),
-                                                            work_dir=processor.work_dir)
+                                                            work_dir=work_dir or processor.work_dir)
 
     def stop(period):
         raise KeyboardInterrupt
@@ -687,8 +694,66 @@ def test_processor_start_removes_what_was_decoded_for_objects_that_are_gone(proc
     monkeypatch.setattr(processor_module.time, "sleep", stop)
     with pytest.raises(KeyboardInterrupt):
         restarted.start()
-    assert sorted(processor.output.objects) == ["catalog.json"]
-    assert list(restarted.catalog.json_dir.iterdir()) == [] and list(restarted.catalog.objects_dir.iterdir()) == []
+    return restarted
+
+
+@pytest.mark.parametrize("failure", ["listing", "download"])
+def test_processor_start_keeps_decoded_json_when_the_startup_scan_is_incomplete(processor, monkeypatch, failure):
+    for i, name in enumerate(("a.fdp", "b.fdp")):
+        processor.downlink.put(name, make_dp(seconds=SECONDS + i))
+        processor.scan(from_scan=False)
+        processor.catalog.request_decode(name)
+        processor.catalog.decode_next(block=False)
+    decoded = sorted(name for name in processor.output.objects if name.startswith("decoded/"))
+    assert len(decoded) == 2
+    if failure == "download":
+        processor.downlink.failing_downloads.add("a.fdp")
+    else:
+        monkeypatch.setattr(processor.downlink, "list_objects", lambda prefix=None: 1 / 0)
+    restarted = restart(processor, monkeypatch)
+    assert sorted(name for name in processor.output.objects if name.startswith("decoded/")) == decoded
+    assert len(list(restarted.catalog.json_dir.iterdir())) == 2
+    monkeypatch.undo()
+    processor.downlink.failing_downloads.clear()
+    restarted.scan(from_scan=False)  # the next poll finds the products; their staged copies are still there
+    for name in ("a.fdp", "b.fdp"):
+        restarted.catalog.request_decode(name)
+        restarted.catalog.decode_next(block=False)
+    assert [product["state"] for product in restarted.catalog.list()] == ["DECODED", "DECODED"]
+
+
+def test_processor_forgets_a_product_recreated_as_an_object_it_does_not_look_at(processor):
+    processor.downlink.put("a.fdp", make_dp())
+    processor.scan(from_scan=False)
+    processor.catalog.request_decode("a.fdp")
+    processor.catalog.decode_next(block=False)
+    processor.downlink.put("a.fdp", b"x")
+    processor.scan(from_scan=False)
+    assert processor.catalog.list() == [] and "decoded/" + JSON_NAME not in processor.output.objects
+
+
+def test_processor_accepts_a_linked_work_dir_named_by_the_operator(processor, monkeypatch, tmp_path):
+    (tmp_path / "volume").mkdir()
+    (tmp_path / "link").symlink_to(tmp_path / "volume")
+    processor.downlink.put("a.fdp", make_dp())
+    assert restart(processor, monkeypatch, work_dir=tmp_path / "link").catalog.list()[0]["name"] == "a.fdp"
+
+
+def test_processor_start_removes_what_was_decoded_for_objects_that_are_gone(processor, monkeypatch):
+    processor.downlink.put("a.fdp", make_dp())
+    processor.scan(from_scan=False)
+    processor.catalog.request_decode("a.fdp")
+    processor.catalog.decode_next(block=False)
+    processor.downlink.put("b.fdp", make_dp(seconds=SECONDS + 1))
+    processor.scan(from_scan=False)
+    processor.catalog.request_decode("b.fdp")
+    processor.catalog.decode_next(block=False)
+    del processor.downlink.objects["a.fdp"]  # removed while the processor is down
+    restarted = restart(processor, monkeypatch)
+    kept = dp_json_filename("DpDemoContainer", SECONDS + 1, USECONDS)
+    assert sorted(processor.output.objects) == ["catalog.json", "decoded/" + kept]
+    assert [path.name for path in restarted.catalog.json_dir.iterdir()] == [kept]
+    assert list(restarted.catalog.objects_dir.iterdir()) == [restarted.catalog.local_path("b.fdp")]
 
 
 def test_processor_clears_a_catalog_publish_error_when_publishing_recovers(processor):
