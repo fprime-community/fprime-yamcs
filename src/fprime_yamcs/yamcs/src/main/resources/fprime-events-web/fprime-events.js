@@ -12,7 +12,8 @@
  *
  * Two custom elements are defined:
  *  - <fprime-yamcs>: initializer element (named after the Yamcs plugin id),
- *    instantiated by yamcs-web at startup to register the sidebar item and
+ *    instantiated by yamcs-web at startup to register the sidebar items (F´ Events,
+ *    F´ Data Products) and
  *    mount the data-flow orb (see fprime-dataflow.js).
  *  - <fprime-events>: the event display page, mounted at /ext/fprime-events.
  */
@@ -602,12 +603,25 @@ class FprimeEventsElement extends HTMLElement {
   }
 }
 
+// yamcs-web hands the same service to the initializer more than once; register once per service
+const registeredServices = new WeakSet();
+
 class FprimeYamcsInitializer extends HTMLElement {
   set extensionService(service) {
+    if (registeredServices.has(service)) {
+      return;
+    }
+    registeredServices.add(service);
     service.addNavItem("archive", {
       path: "ext/fprime-events",
       label: "F´ Events",
       icon: "event_note",
+    });
+    // The page itself is defined in fprime-dataproducts.js
+    service.addNavItem("archive", {
+      path: "ext/fprime-dataproducts",
+      label: "F´ Data Products (exp.)",
+      icon: "inventory_2",
     });
     // Mount the GDS-style data-flow orb (defined in fprime-dataflow.js);
     // whenDefined guards against script load-order differences

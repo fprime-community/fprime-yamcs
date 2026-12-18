@@ -172,6 +172,24 @@ public class FprimeFilePacketService extends AbstractFileTransferService impleme
                 spacePacket.length);
     }
 
+    /**
+     * Bucket object name for a downlink destination path, or null when it names nothing inside the bucket.
+     * Object names are relative and normalized: "/a/b" and "./a/b" both become "a/b"; ".." segments are folded
+     * into the root so a destination can never escape the bucket or the mirror directory.
+     */
+    static String bucketObjectName(String destinationPath) {
+        String objectName;
+        try {
+            objectName = java.nio.file.Paths.get("/", destinationPath).normalize().toString().substring(1);
+        } catch (java.nio.file.InvalidPathException e) {
+            return null;
+        }
+        if (objectName.isEmpty() || objectName.equals("..") || objectName.startsWith("../")) {
+            return null;
+        }
+        return objectName;
+    }
+
     // Configuration — downlink
     private String inStreamName;
     private String cfdpInStreamName;
@@ -1027,10 +1045,12 @@ public class FprimeFilePacketService extends AbstractFileTransferService impleme
             return;
         }
 
-        // Strip leading "/" from the destination so the bucket sees a relative key.
-        String objectName = inflight.destinationPath.startsWith("/")
-                ? inflight.destinationPath.substring(1)
-                : inflight.destinationPath;
+        String objectName = bucketObjectName(inflight.destinationPath);
+        if (objectName == null) {
+            LOG.warn("Rejecting downlink destination outside the bucket root: {}", inflight.destinationPath);
+            failInflight("destination is not a file inside the bucket: " + inflight.destinationPath);
+            return;
+        }
 
         try {
             // putObjectAsync returns a CompletableFuture<Void>; block on it so
@@ -1042,8 +1062,8 @@ public class FprimeFilePacketService extends AbstractFileTransferService impleme
                     objectName, inflight.bytesReceived, bucketName);
 
             try {
-                Files.createDirectories(downlinkMirrorDir);
                 Path mirrorPath = downlinkMirrorDir.resolve(objectName);
+                Files.createDirectories(mirrorPath.getParent());
                 Files.write(mirrorPath, inflight.reassemblyBuffer);
                 LOG.info("Mirrored downlink file to {}", mirrorPath);
             } catch (IOException e) {
