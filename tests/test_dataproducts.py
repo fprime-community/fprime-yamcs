@@ -530,12 +530,12 @@ def test_processor_retries_a_failed_download_a_bounded_number_of_times(processor
     assert processor._download_failures["a.fdp"] == processor_module.DOWNLOAD_ATTEMPTS
     processor.downlink.failing_downloads.clear()
     assert processor.scan(from_scan=False) == 0  # given up on that version of the object
-    assert "download of a.fdp failed 3 times" in processor.last_error
+    assert "reading a.fdp failed 3 times" in processor.last_error
     processor.downlink.put("b.fdp", make_dp(seconds=SECONDS + 1))  # another product's success does not hide it
     processor.scan(from_scan=False)
     processor.catalog.request_decode("b.fdp")
     processor.catalog.decode_next(block=False)
-    assert "download of a.fdp failed 3 times" in processor.last_error
+    assert "reading a.fdp failed 3 times" in processor.last_error
     processor.downlink.put("a.fdp", b"x")  # re-created as an object that is not looked at
     processor.scan(from_scan=False)
     assert processor.last_error is None
@@ -697,7 +697,7 @@ def restart(processor, monkeypatch, work_dir=None):
     return restarted
 
 
-@pytest.mark.parametrize("failure", ["listing", "download"])
+@pytest.mark.parametrize("failure", ["listing", "download", "staging", "exception"])
 def test_processor_start_keeps_decoded_json_when_the_startup_scan_is_incomplete(processor, monkeypatch, failure):
     for i, name in enumerate(("a.fdp", "b.fdp")):
         processor.downlink.put(name, make_dp(seconds=SECONDS + i))
@@ -708,6 +708,11 @@ def test_processor_start_keeps_decoded_json_when_the_startup_scan_is_incomplete(
     assert len(decoded) == 2
     if failure == "download":
         processor.downlink.failing_downloads.add("a.fdp")
+    elif failure == "staging":
+        monkeypatch.setattr(processor_module.DataProductCatalog, "local_path",
+                            lambda self, name: self.directory / "failed.json" / "x")  # cannot be written
+    elif failure == "exception":
+        monkeypatch.setattr(processor_module.FPrimeDataProductProcessor, "_consider_object", lambda *args: 1 / 0)
     else:
         monkeypatch.setattr(processor.downlink, "list_objects", lambda prefix=None: 1 / 0)
     restarted = restart(processor, monkeypatch)

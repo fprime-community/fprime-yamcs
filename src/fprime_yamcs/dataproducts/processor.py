@@ -163,8 +163,11 @@ class FPrimeDataProductProcessor:
             self._download_failures.pop(info.name, None)
             self._errors.pop(("download", info.name), None)
             return False
-        try:
+        try:  # downloading the object and staging it in the working directory can both fail for a while
             data = self.in_bucket.download_object(info.name)
+            received = utc_iso(info.created) if info.created else utc_iso()
+            listed = self.catalog.consider(info.name, data, received=received, from_scan=from_scan,
+                                           existing_json=self._existing_json if from_scan else None)
         except Exception as exc:
             attempts = self._download_failures.get(info.name, 0) + 1
             self._download_failures[info.name] = attempts
@@ -172,15 +175,12 @@ class FPrimeDataProductProcessor:
                 self._seen.pop(info.name, None)  # retried on the next poll
             else:
                 self._errors[("download", info.name)] = (
-                    f"download of {info.name} failed {attempts} times, object ignored: {exc}")
-            logger.warning("Download of %s failed (attempt %d/%d): %s", info.name, attempts, DOWNLOAD_ATTEMPTS, exc)
+                    f"reading {info.name} failed {attempts} times, object ignored: {exc}")
+            logger.warning("Reading %s failed (attempt %d/%d): %s", info.name, attempts, DOWNLOAD_ATTEMPTS, exc)
             self.scan_complete = False
             return False
         self._download_failures.pop(info.name, None)
         self._errors.pop(("download", info.name), None)
-        received = utc_iso(info.created) if info.created else utc_iso()
-        listed = self.catalog.consider(info.name, data, received=received, from_scan=from_scan,
-                                       existing_json=self._existing_json if from_scan else None)
         if not listed and info.name.lower().endswith(".fdp"):
             logger.info("Object %s is not a valid data product, ignored", info.name)
         return listed

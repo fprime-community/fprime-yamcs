@@ -268,15 +268,12 @@ class DataProductCatalog:
         except ValueError as exc:
             logger.warning("Ignoring object: %s", exc)
             return False
-        try:
-            self.objects_dir.mkdir(parents=True, exist_ok=True)
-            tmp_path = path.with_name(path.name + ".tmp")
-            with open(tmp_path, "wb") as file_handle:
-                file_handle.write(data)
-            os.replace(tmp_path, path)
-        except OSError as exc:
-            logger.warning("Cannot stage %s in %s: %s", name, self.directory, exc)
-            return False
+        # An OSError here is the caller's to handle: the object was not looked at, which is not "not a product"
+        self.objects_dir.mkdir(parents=True, exist_ok=True)
+        tmp_path = path.with_name(path.name + ".tmp")
+        with open(tmp_path, "wb") as file_handle:
+            file_handle.write(data)
+        os.replace(tmp_path, path)
         header = self._sniff(path)
         if header is None:
             self._remove(path)
