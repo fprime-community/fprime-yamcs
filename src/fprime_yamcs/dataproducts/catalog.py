@@ -143,8 +143,8 @@ class DataProductCatalog:
     object name> for the decoder and the decoded JSON is written to <directory>/decoded/<json_name>; both names are
     built here, never taken from the downlinked object. `publisher(json_name, path)` is called (on
     the worker thread) with every freshly written JSON; an exception from it marks the product FAILED.
-    `unpublisher(json_name)` is called when a decoded product leaves the catalog. Only files the catalog wrote are
-    ever removed.
+    `unpublisher(json_name)` is called when a decoded product leaves the catalog. The objects/ and decoded/
+    sub-directories belong to the catalog: remove_unowned_files() empties them of what no listed product owns.
     """
 
     def __init__(self, dictionaries, directory: pathlib.Path, publisher: Optional[Callable] = None,

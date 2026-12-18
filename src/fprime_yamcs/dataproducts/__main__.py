@@ -35,7 +35,8 @@ def parse_args():
     parser.add_argument("--work-dir", type=Path, default=None,
                         help="Local working directory, kept across restarts (default: "
                              "<tempdir>/fprime-dataproducts-<uid>-<instance>, private to the user, refused "
-                             "when it is a symbolic link or belongs to another user)")
+                             "when it is a symbolic link or belongs to another user); its objects/ and decoded/ "
+                             "sub-directories are cleaned at startup")
     parser.add_argument("--verbose", "-v", action="store_true", help="Enable verbose logging")
     args = parser.parse_args()
     if args.dictionary is None:
