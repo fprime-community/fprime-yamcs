@@ -1,7 +1,9 @@
 package com.example.myproject;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import org.junit.jupiter.api.Test;
@@ -32,5 +34,21 @@ class FprimeFilePacketServiceTest {
     void cfdpPduDropsSpacePacketHeaderAndDescriptor() {
         byte[] packet = { 0x00, 0x03, (byte) 0xC0, 0x00, 0x00, 0x05, 0x00, 0x03, 0x24, 0x11, 0x22, 0x33 };
         assertArrayEquals(new byte[] { 0x24, 0x11, 0x22, 0x33 }, FprimeFilePacketService.cfdpPdu(packet));
+    }
+
+    @Test
+    void bucketObjectNamesAreRelativeAndNormalized() {
+        assertEquals("DpCat/a.fdp", FprimeFilePacketService.bucketObjectName("./DpCat/a.fdp"));
+        assertEquals("DpCat/a.fdp", FprimeFilePacketService.bucketObjectName("/DpCat/a.fdp"));
+        assertEquals("a.fdp", FprimeFilePacketService.bucketObjectName("DpCat/../a.fdp"));
+    }
+
+    @Test
+    void bucketObjectNamesNeverEscapeTheRoot() {
+        assertEquals("etc/passwd", FprimeFilePacketService.bucketObjectName("../../etc/passwd"));
+        assertEquals("b", FprimeFilePacketService.bucketObjectName("a/../../b"));
+        for (String destination : new String[] { "", "/", ".", "..", "../..", "a/.." }) {
+            assertNull(FprimeFilePacketService.bucketObjectName(destination), destination);
+        }
     }
 }

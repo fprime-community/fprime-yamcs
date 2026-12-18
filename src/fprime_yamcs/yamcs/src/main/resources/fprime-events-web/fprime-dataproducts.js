@@ -486,9 +486,8 @@ class FprimeDataProductsElement extends HTMLElement {
       actions.appendChild(document.createTextNode(" "));
       const link = document.createElement("a");
       link.href = this._client.getObjectURL(DP_BUCKET, product.json_name);
-      link.target = "_blank";
-      link.rel = "noopener";
-      link.textContent = "Open JSON";
+      link.download = product.json_name;
+      link.textContent = ".json";
       link.title = product.json_name;
       actions.appendChild(link);
     }

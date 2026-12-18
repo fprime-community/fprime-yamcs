@@ -4,6 +4,7 @@ The header type comes from fprime-gds and needs the dictionary-configured types,
 the tests register on the ConfigManager; a fake dictionary provides one container.
 """
 
+import datetime
 import json
 import struct
 from types import SimpleNamespace
@@ -15,6 +16,7 @@ from fprime_gds.common.models.serialize.numerical_types import U8Type, U32Type
 from fprime_gds.common.models.serialize.time_type import TimeType
 from fprime_gds.common.utils.config_manager import ConfigManager
 
+from fprime_yamcs.dataproducts import processor as processor_module
 from fprime_yamcs.dataproducts.catalog import (
     DataProductCatalog,
     DecodeQueueFull,
@@ -288,3 +290,137 @@ def test_failed_state_survives_restart(tmp_path):
     assert second.request_decode("bad.fdp") == "QUEUED"
     second.consider("bad.fdp", make_dp())  # re-created as a good file: no longer failed
     assert second.list()[0]["state"] == "DETECTED" and not (tmp_path / "failed.json").read_text().strip("{} \n")
+
+
+# ---------------------------------------------------------------------- processor (YAMCS side, on fake buckets)
+
+
+class FakeBucket:
+    """In-memory stand-in for a yamcs-client Bucket"""
+
+    max_object_count = 1000
+
+    def __init__(self):
+        self.objects = {}
+        self.clock = 0
+        self.failing_downloads = set()
+        self.uploads = []
+
+    def put(self, name, data=b""):
+        self.clock += 1
+        created = datetime.datetime.fromtimestamp(self.clock, datetime.timezone.utc)
+        self.objects[name] = SimpleNamespace(name=name, size=len(data), created=created, data=data)
+
+    def list_objects(self, prefix=None):
+        return SimpleNamespace(objects=[info for name, info in self.objects.items()
+                                        if prefix is None or name.startswith(prefix)])
+
+    def download_object(self, name):
+        if name in self.failing_downloads:
+            raise ConnectionError("download refused")
+        return self.objects[name].data
+
+    def upload_object(self, name, file_handle, content_type=None):
+        self.uploads.append(name)
+        self.put(name, file_handle.read())
+
+    def delete_object(self, name):
+        del self.objects[name]
+
+
+@pytest.fixture
+def processor(tmp_path, monkeypatch):
+    buckets = {"fprimeFilesIn": FakeBucket(), "fprimeDataProducts": FakeBucket()}
+    storage = SimpleNamespace(get_bucket=lambda name, create=False: buckets[name])
+    monkeypatch.setattr(processor_module, "YamcsClient", lambda url: SimpleNamespace(get_storage_client=lambda: storage))
+    dictionaries = fake_dictionaries()
+    dictionaries.load_dictionaries = lambda *args: None
+
+    def dictionaries_factory():
+        return dictionaries
+
+    dictionaries_factory.load_dictionaries_into_config = lambda path: None
+    monkeypatch.setattr(processor_module, "Dictionaries", dictionaries_factory)
+    dictionary = tmp_path / "dictionary.json"
+    dictionary.write_text("{}")
+    proc = processor_module.FPrimeDataProductProcessor("http://yamcs", "instance", str(dictionary),
+                                                       work_dir=tmp_path / "work")
+    proc._published_json_names = set()
+    proc.downlink, proc.output = buckets["fprimeFilesIn"], buckets["fprimeDataProducts"]
+    return proc
+
+
+def published_catalog(proc):
+    return json.loads(proc.output.objects["catalog.json"].data)
+
+
+def test_processor_lists_new_objects_and_drops_vanished_ones(processor):
+    processor.downlink.put("DpCat/a.fdp", make_dp())
+    processor.downlink.put("notes.txt", b"not a data product")
+    assert processor.scan(from_scan=False) == 1
+    assert processor.scan(from_scan=False) == 0  # unchanged objects are not considered twice
+    assert [product["name"] for product in processor.catalog.list()] == ["DpCat/a.fdp"]
+    processor.downlink.put("DpCat/a.fdp", make_dp(seconds=SECONDS + 1))  # re-created: considered again
+    assert processor.scan(from_scan=False) == 1
+    assert processor.catalog.list()[0]["time"]["seconds"] == SECONDS + 1
+    del processor.downlink.objects["DpCat/a.fdp"]
+    processor.scan(from_scan=False)
+    assert processor.catalog.list() == []
+
+
+def test_processor_retries_a_failed_download_a_bounded_number_of_times(processor):
+    processor.downlink.put("a.fdp", make_dp())
+    processor.downlink.failing_downloads.add("a.fdp")
+    for _ in range(processor_module.DOWNLOAD_ATTEMPTS + 2):
+        assert processor.scan(from_scan=False) == 0
+    assert processor._download_failures["a.fdp"] == processor_module.DOWNLOAD_ATTEMPTS
+    processor.downlink.failing_downloads.clear()
+    assert processor.scan(from_scan=False) == 0  # given up on that version of the object
+    processor.downlink.put("b.fdp", make_dp(seconds=SECONDS + 1))
+    processor.downlink.failing_downloads.add("b.fdp")
+    assert processor.scan(from_scan=False) == 0
+    processor.downlink.failing_downloads.clear()
+    assert processor.scan(from_scan=False) == 1  # a transient failure is retried on the next poll
+
+
+def test_processor_applies_and_consumes_control_objects(processor):
+    processor.downlink.put("DpCat/a.fdp", make_dp())
+    processor.scan(from_scan=False)
+    for name in ("requests/DpCat/a.fdp", "requests/unknown.fdp", "requests/../../etc/passwd", "settings/other"):
+        processor.output.put(name)
+    processor.output.put("settings/auto_decode", b"maybe")
+    processor._handle_control()
+    assert not [name for name in processor.output.objects if name.startswith(("requests/", "settings/"))]
+    assert processor.catalog.list()[0]["state"] == "QUEUED"
+    assert processor.catalog.auto_decode is False  # an invalid value changes nothing
+    processor.output.put("settings/auto_decode", b" TRUE\n")
+    processor._handle_control()
+    assert processor.catalog.auto_decode is True
+    processor.output.put("settings/auto_decode", b"false")
+    processor._handle_control()
+    assert processor.catalog.auto_decode is False
+
+
+def test_processor_publishes_decoded_json_and_the_catalog_on_change(processor):
+    processor.downlink.put("DpCat/a.fdp", make_dp())
+    processor.scan(from_scan=False)
+    processor._publish_catalog()
+    catalog = published_catalog(processor)
+    assert catalog["products"][0]["state"] == "DETECTED"
+    assert catalog["processor"] == {"last_error": None, "poll_period": processor_module.POLL_PERIOD,
+                                    "liveness_period": processor_module.LIVENESS_PERIOD}
+    processor._publish_catalog()
+    assert processor.output.uploads == ["catalog.json"]  # an unchanged catalog is not rewritten within the period
+    processor.catalog.request_decode("DpCat/a.fdp")
+    assert processor.catalog.decode_next(block=False)
+    processor._publish_catalog()
+    json_name = dp_json_filename("DpDemoContainer", SECONDS, USECONDS)
+    assert processor.output.uploads == ["catalog.json", json_name, "catalog.json"]
+    assert json.loads(processor.output.objects[json_name].data)["Header"]["Id"]["value"] == CONTAINER_ID
+    assert published_catalog(processor)["products"][0]["state"] == "DECODED"
+
+
+def test_processor_sizes_the_catalog_to_the_output_bucket(processor, tmp_path):
+    assert processor.catalog._catalog_limit == 1000 - processor_module.BUCKET_HEADROOM
+    with pytest.raises(FileNotFoundError):
+        processor_module.FPrimeDataProductProcessor("http://yamcs", "instance", str(tmp_path / "missing.json"))
