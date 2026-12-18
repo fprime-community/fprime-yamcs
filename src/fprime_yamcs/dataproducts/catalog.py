@@ -6,11 +6,11 @@ In-memory catalog of F Prime data products found among files downlinked into YAM
 Products are detected by sniffing the data product header (including its CRC) through fprime-gds's
 DataProductDecoder.decode_header() and listed with their container (resolved through the topology dictionary) and
 header time stamp. Decoding runs on one daemon worker thread fed by a bounded queue, either on request or
-automatically when the auto-decode flag is set, and writes <ContainerShortName>_<sec:08d>_<usec:08d>.json (the same
-name `fprime-dp decode --rename-id` and the fprime-gds Data Products tab produce). Publishing the JSON (to a YAMCS
-bucket) is delegated to a `publisher` callable so this module stays free of YAMCS client code.
+automatically when the auto-decode flag is set, and writes <ContainerShortName>_<sec:08d>_<usec:08d>.json (the name
+`fprime-dp decode --rename-id` produces). Publishing the JSON (to a YAMCS bucket) is delegated to a `publisher`
+callable so this module stays free of YAMCS client code.
 
-The catalog is a no-op when the dictionary has no data product containers.
+The catalog lists nothing when the dictionary has no data product containers (`enabled` is False).
 
 Licensed under the Apache License, Version 2.0 (the "License"); see http://www.apache.org/licenses/LICENSE-2.0
 """
@@ -18,6 +18,7 @@ import collections
 import dataclasses
 import datetime
 import enum
+import hashlib
 import json
 import os
 import pathlib
@@ -43,6 +44,11 @@ def dp_container_short_name(container) -> str:
 def dp_json_filename(short_name: str, seconds: int, microseconds: int) -> str:
     """<ContainerShortName>_<sec:08d>_<usec:08d>.json, the %08 padding of DpWriter's DP_FILENAME_FORMAT"""
     return f"{short_name}_{seconds:08d}_{microseconds:08d}.json"
+
+
+def unknown_container_name(container_id: int) -> str:
+    """Stands in for the container name of an ID the dictionary lacks: Dp_<id:08d>, as in DpWriter file names"""
+    return f"Dp_{container_id:08d}"
 
 
 class DecodeQueueFull(Exception):
@@ -132,8 +138,9 @@ def utc_iso(value=None) -> str:
 class DataProductCatalog:
     """Bounded catalog of data products plus a single decode worker. Thread-safe.
 
-    `directory` is a private working directory: product bytes are staged under <directory>/objects/<object name> for
-    the decoder and the decoded JSON is written to <directory>/<json_name>. `publisher(json_name, path)` is called (on
+    `directory` is a private working directory: product bytes are staged under <directory>/objects/<sha256 of the
+    object name> for the decoder and the decoded JSON is written to <directory>/decoded/<json_name>; both names are
+    built here, never taken from the downlinked object. `publisher(json_name, path)` is called (on
     the worker thread) with every freshly written JSON; an exception from it marks the product FAILED.
     `unpublisher(json_name)` is called when a decoded product leaves the catalog. Only files the catalog wrote are
     ever removed.
@@ -145,6 +152,7 @@ class DataProductCatalog:
         self._dictionaries = dictionaries
         self.directory = pathlib.Path(directory)
         self.objects_dir = self.directory / "objects"
+        self.json_dir = self.directory / "decoded"
         self._publisher = publisher
         self._unpublisher = unpublisher
         self._generation = 0  # catalog-wide, so a stale queue item never matches a re-created entry
@@ -160,9 +168,13 @@ class DataProductCatalog:
         self._enabled = False
         self._header_size = 0
         self._revision = 0
+        self._ambiguous_short_names = set()
         try:
             if dictionaries is not None and bool(dictionaries.dp_container_id):
                 self._header_size = get_dp_header_type()().getMaxSize()
+                short_names = collections.Counter(
+                    dp_container_short_name(container) for container in dictionaries.dp_container_id.values())
+                self._ambiguous_short_names = {name for name, count in short_names.items() if count > 1}
                 self._enabled = True
         except Exception as exc:
             logger.warning("Data products disabled, header type not available: %s", exc)
@@ -171,6 +183,11 @@ class DataProductCatalog:
     @property
     def enabled(self) -> bool:
         return self._enabled
+
+    @property
+    def header_size(self) -> int:
+        """Size of a data product header: no smaller object can be a data product"""
+        return self._header_size
 
     @property
     def auto_decode(self) -> bool:
@@ -190,9 +207,15 @@ class DataProductCatalog:
         try:
             with open(self._failed_path, "r", encoding="utf-8") as handle:
                 loaded = json.load(handle)
-            return loaded if isinstance(loaded, dict) else {}
         except (OSError, ValueError):
             return {}
+        if not isinstance(loaded, dict):
+            return {}
+        # The file is only ever written here, but a damaged or foreign one must not stop the service
+        return {name: {"error": value["error"], "file_size": value["file_size"]}
+                for name, value in loaded.items()
+                if isinstance(value, dict) and isinstance(value.get("error"), str)
+                and isinstance(value.get("file_size"), int)}
 
     def _sync_failed_locked(self):
         """Keep failed.json equal to the FAILED entries (an entry that left FAILED, or the catalog, is dropped)"""
@@ -216,11 +239,12 @@ class DataProductCatalog:
     # ------------------------------------------------------------------ detection
 
     def local_path(self, name: str) -> pathlib.Path:
-        """Staged copy of a downlinked object, keeping its full name so distinct objects never share a file"""
+        """Staged copy of a downlinked object: a hash of its full name, so distinct objects never share a file and
+        no part of the (spacecraft-chosen) name reaches the file system"""
         parts = [part for part in pathlib.PurePosixPath(name).parts if part not in ("", "/", ".")]
         if not parts or ".." in parts:
             raise ValueError(f"unsafe object name {name!r}")
-        return self.objects_dir.joinpath(*parts)
+        return self.objects_dir / hashlib.sha256(name.encode("utf-8", "surrogatepass")).hexdigest()
 
     def consider(self, name: str, data: bytes, received: Optional[str] = None, from_scan: bool = False,
                  existing_json: Optional[Callable[[str], Optional[bytes]]] = None) -> bool:
@@ -244,7 +268,7 @@ class DataProductCatalog:
             logger.warning("Ignoring object: %s", exc)
             return False
         try:
-            path.parent.mkdir(parents=True, exist_ok=True)
+            self.objects_dir.mkdir(parents=True, exist_ok=True)
             tmp_path = path.with_name(path.name + ".tmp")
             with open(tmp_path, "wb") as file_handle:
                 file_handle.write(data)
@@ -263,8 +287,15 @@ class DataProductCatalog:
         time = header["Time"]
         seconds, microseconds = time["seconds"], time["microseconds"]
         data_size = header["DataSize"]["value"]
-        # Unknown container: derive the name from the object name, never equal to it (the object could be *.json)
-        json_name = dp_json_filename(short_name, seconds, microseconds) if short_name else f"{path.name}.json"
+        # The JSON name is built from validated header fields only and is unique per container and time: a short
+        # name shared by several containers is replaced by the full name, an unknown container by Dp_<id>
+        if short_name is None:
+            json_stem = unknown_container_name(container_id)
+        elif short_name in self._ambiguous_short_names:
+            json_stem = container.get_name()
+        else:
+            json_stem = short_name
+        json_name = dp_json_filename(json_stem, seconds, microseconds)
         entry = DpEntry(
             name=name,
             path=path,
@@ -294,9 +325,9 @@ class DataProductCatalog:
             except Exception as exc:  # the lookup must never block detection
                 logger.debug("Lookup of existing %s failed: %s", json_name, exc)
         with self._lock:
-            previous = self._entries.get(name)
-            if previous is not None and self._json_owner.get(previous.json_name) == name:
-                self._json_owner.pop(previous.json_name)
+            if name in self._entries:
+                # re-created object: what was produced for the previous content goes, its staged file was replaced
+                self._release_json_locked(self._entries.pop(name))
             self._generation += 1
             entry.generation = self._generation
             self._entries[name] = entry
@@ -360,39 +391,49 @@ class DataProductCatalog:
         dropped = self._entries.pop(name)
         self._failed.pop(name, None)
         self._remove(dropped.path)
-        if self._json_owner.get(dropped.json_name) == name:
-            self._json_owner.pop(dropped.json_name, None)
-            self._remove(self.directory / dropped.json_name)
-            if self._unpublisher is not None:
-                try:
-                    self._unpublisher(dropped.json_name)
-                except Exception as exc:
-                    logger.warning("Unpublishing %s failed: %s", dropped.json_name, exc)
-            # the first copy that was waiting behind the owner becomes decodable again
-            successor = next((e for e in self._entries.values()
-                              if e.json_name == dropped.json_name and e.state is DecodeState.DUPLICATE), None)
-            if successor is not None:
-                successor.state, successor.error = DecodeState.DETECTED, None
-                if self._auto_decode and not successor.incomplete:
-                    try:
-                        self._request_decode_locked(successor)
-                    except DecodeQueueFull:
-                        pass  # caught up later
+        self._release_json_locked(dropped)
         self._changed_locked()
+
+    def _release_json_locked(self, dropped: DpEntry):
+        """Remove the decoded JSON an entry that left the catalog owned, and let a waiting duplicate take over"""
+        if self._json_owner.get(dropped.json_name) != dropped.name:
+            return
+        self._json_owner.pop(dropped.json_name, None)
+        self._discard_json(dropped.json_name)
+        # the first copy that was waiting behind the owner becomes decodable again
+        successor = next((e for e in self._entries.values()
+                          if e.json_name == dropped.json_name and e.state is DecodeState.DUPLICATE), None)
+        if successor is not None:
+            successor.state, successor.error = DecodeState.DETECTED, None
+            if self._auto_decode and not successor.incomplete:
+                try:
+                    self._request_decode_locked(successor)
+                except DecodeQueueFull:
+                    pass  # caught up later
+
+    def _discard_json(self, json_name: str):
+        """Remove a decoded JSON locally and from where it was published"""
+        self._remove(self.json_dir / json_name)
+        if self._unpublisher is not None:
+            try:
+                self._unpublisher(json_name)
+            except Exception as exc:
+                logger.warning("Unpublishing %s failed: %s", json_name, exc)
 
     def _forget_not_product(self, name: str):
         """An object listed earlier was re-created with content that is not a data product"""
         with self._lock:
-            entry = self._entries.get(name)
-            if entry is not None and entry.state not in ACTIVE_STATES:
+            if name in self._entries:
                 self._drop_locked(name)
                 logger.info("Data product %s replaced by a non-product object, dropped", name)
 
     def forget(self, name: str) -> bool:
-        """Drop a product whose object disappeared from the bucket. Returns True when it was listed."""
+        """Drop a product whose object disappeared from the bucket. Returns True when it was listed.
+
+        A product being decoded is dropped too: the worker discards its result when it finds the entry gone.
+        """
         with self._lock:
-            entry = self._entries.get(name) if self._enabled else None
-            if entry is None or entry.state in ACTIVE_STATES:
+            if not self._enabled or name not in self._entries:
                 return False
             self._drop_locked(name)
         logger.info("Data product %s removed from the bucket, dropped", name)
@@ -503,15 +544,16 @@ class DataProductCatalog:
             entry.state = DecodeState.DECODING
             self._changed_locked()
             path, json_name = entry.path, entry.json_name
-        tmp_path = self.directory / f"{json_name}.tmp"
+        tmp_path = self.json_dir / f"{json_name}.tmp"
         try:
+            self.json_dir.mkdir(parents=True, exist_ok=True)
             result = DataProductDecoder(self._dictionaries, str(path)).decode()
             with open(tmp_path, "w") as file_handle:
                 json.dump(result, file_handle, indent=2, default=str)
         except Exception as exc:
             self._remove(tmp_path)
             logger.warning("Decoding %s failed: %s: %s", name, type(exc).__name__, exc)
-            self._fail(name, generation, f"{type(exc).__name__}: {exc}")
+            self._fail(name, generation, self._public_error(exc))
             return
         with self._lock:
             entry = self._entries.get(name)
@@ -524,12 +566,12 @@ class DataProductCatalog:
                 entry.error = f"same product as {self._json_owner[json_name]}"
                 self._changed_locked()
                 return
-            json_path = self.directory / json_name
+            json_path = self.json_dir / json_name
             try:
                 os.replace(tmp_path, json_path)
             except OSError as exc:
                 self._remove(tmp_path)
-                entry.state, entry.error = DecodeState.FAILED, f"{type(exc).__name__}: {exc}"
+                entry.state, entry.error = DecodeState.FAILED, self._public_error(exc)
                 self._changed_locked()
                 return
         try:
@@ -537,11 +579,14 @@ class DataProductCatalog:
                 self._publisher(json_name, json_path)
         except Exception as exc:
             logger.warning("Publishing %s failed: %s: %s", json_name, type(exc).__name__, exc)
-            self._fail(name, generation, f"publish failed: {type(exc).__name__}: {exc}")
+            self._fail(name, generation, f"publish failed: {self._public_error(exc)}")
             return
         with self._lock:
             entry = self._entries.get(name)
             if entry is None or entry.generation != generation:
+                # the object vanished or was re-created during the decode: nothing may be left behind for it
+                if self._json_owner.get(json_name) is None:
+                    self._discard_json(json_name)
                 return
             entry.state, entry.error = DecodeState.DECODED, None
             self._json_owner[json_name] = name
@@ -554,6 +599,10 @@ class DataProductCatalog:
                 return
             entry.state, entry.error = DecodeState.FAILED, error
             self._changed_locked()
+
+    def _public_error(self, exc: Exception) -> str:
+        """Error text for catalog.json: the exception without the server's working directory"""
+        return f"{type(exc).__name__}: {exc}".replace(str(self.directory), "<work-dir>")
 
     @staticmethod
     def _remove(path: pathlib.Path):

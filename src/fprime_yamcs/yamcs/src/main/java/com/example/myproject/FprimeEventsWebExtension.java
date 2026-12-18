@@ -18,8 +18,9 @@ import org.yamcs.web.WebPlugin;
  * Registers the "F Prime Events" web extension (F´ Events and F´ Data Products pages, data-flow orb) with the
  * Yamcs web interface.
  *
- * The extension provides a GDS-style event display: whole-row severity
- * coloring and filtering on event ID, name, and F Prime severity. Static web
+ * The extension provides a GDS-style event display (whole-row severity
+ * coloring and filtering on event ID, name, and F Prime severity) and the
+ * experimental F´ Data Products page. Static web
  * assets are packaged on the classpath and extracted to a temporary directory
  * at load time, as required by {@link WebPlugin#addExtension}.
  */

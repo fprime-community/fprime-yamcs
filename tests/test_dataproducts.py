@@ -27,6 +27,7 @@ from fprime_yamcs.dataproducts.catalog import (
 
 CONTAINER_ID = 0xA10
 SECONDS, USECONDS = 1793931682, 905638
+JSON_NAME = "DpDemoContainer_1793931682_00905638.json"
 
 
 def register_header_types():
@@ -44,8 +45,9 @@ def register_header_types():
 register_header_types()
 
 
-def make_dp(container_id=CONTAINER_ID, priority=3, seconds=SECONDS, useconds=USECONDS, corrupt=None):
-    """A complete data product with an empty record section; corrupt selects a bad header or data CRC
+def make_dp(container_id=CONTAINER_ID, priority=3, seconds=SECONDS, useconds=USECONDS, corrupt=None, data_size=0):
+    """A data product with an empty record section; corrupt selects a bad header or data CRC and a non-zero
+    data_size announces data the file does not hold (a truncated downlink)
 
     Header layout per Fw/Dp/docs/sdd: descriptor, id, priority (U32 here), Fw.Time, proc types (U8),
     user data (32 x U8), state (U8), data size (U32), header CRC (U32); then data and data CRC.
@@ -53,7 +55,7 @@ def make_dp(container_id=CONTAINER_ID, priority=3, seconds=SECONDS, useconds=USE
     from fprime_gds.common.dp.common import calculate_crc32
 
     time_bytes = TimeType(2, 0, seconds, useconds).serialize()
-    header = struct.pack(">III", 5, container_id, priority) + time_bytes + b"\x00" * 34 + struct.pack(">I", 0)
+    header = struct.pack(">III", 5, container_id, priority) + time_bytes + b"\x00" * 34 + struct.pack(">I", data_size)
     header_crc = calculate_crc32(header) ^ (1 if corrupt == "header" else 0)
     data_crc = calculate_crc32(b"") ^ (1 if corrupt == "data" else 0)
     return header + struct.pack(">II", header_crc, data_crc)
@@ -86,7 +88,12 @@ def test_valid_header_is_listed_and_translated(catalog):
     assert entry["priority"] == 3
     assert (entry["time"]["seconds"], entry["time"]["microseconds"]) == (SECONDS, USECONDS)
     assert entry["state"] == DecodeState.DETECTED.value
-    assert entry["json_name"] == dp_json_filename("DpDemoContainer", SECONDS, USECONDS)
+    assert entry["json_name"] == JSON_NAME
+
+
+def test_json_name_format_is_pinned():
+    assert JSON_NAME == "DpDemoContainer_1793931682_00905638.json"
+    assert dp_json_filename("C", 5, 7) == "C_00000005_00000007.json"
 
 
 @pytest.mark.parametrize("data", [b"", b"not a data product" * 10, make_dp(corrupt="header")])
@@ -98,7 +105,50 @@ def test_junk_and_bad_header_crc_are_rejected(catalog, data):
 def test_unknown_container_is_listed_without_name(catalog):
     assert catalog.consider("unknown.fdp", make_dp(container_id=0x999))
     (entry,) = catalog.list()
-    assert entry["container"] is None and entry["json_name"] == "unknown.fdp.json"
+    assert entry["container"] is None and entry["json_name"] == f"Dp_00002457_{SECONDS}_{USECONDS:08d}.json"
+
+
+@pytest.mark.parametrize("name", ["x/catalog", "failed", f"y/DpDemoContainer_{SECONDS}_{USECONDS:08d}"])
+def test_object_names_never_choose_the_json_name(catalog, name):
+    """A spacecraft-chosen file name cannot aim the decoded JSON at catalog.json, failed.json or another product"""
+    catalog.consider("real.fdp", make_dp())
+    catalog.consider(name, make_dp(container_id=0x999))
+    for product in ("real.fdp", name):
+        catalog.request_decode(product)
+        assert catalog.decode_next(block=False)
+    assert [e["state"] for e in catalog.list()] == ["DECODED", "DECODED"]
+    assert sorted(catalog.published) == sorted([JSON_NAME, f"Dp_00002457_{SECONDS}_{USECONDS:08d}.json"])
+    assert sorted(path.name for path in catalog.json_dir.iterdir()) == sorted(catalog.published)
+    assert not (catalog.directory / "failed.json").exists()
+
+
+def test_unknown_products_sharing_a_base_name_are_not_duplicates(catalog):
+    catalog.consider("a/x.fdp", make_dp(container_id=0x999))
+    catalog.consider("b/x.fdp", make_dp(container_id=0x998, seconds=SECONDS + 1))
+    for product in ("a/x.fdp", "b/x.fdp"):
+        catalog.request_decode(product)
+        catalog.decode_next(block=False)
+    assert [e["state"] for e in catalog.list()] == ["DECODED", "DECODED"]
+    assert len({e["json_name"] for e in catalog.list()}) == 2
+
+
+def test_containers_sharing_a_short_name_get_distinct_json(tmp_path):
+    cat = DataProductCatalog(fake_dictionaries({1: "Ref.a.Img", 2: "Ref.b.Img"}), tmp_path)
+    cat.consider("a.fdp", make_dp(container_id=1))
+    cat.consider("b.fdp", make_dp(container_id=2))
+    assert [e["json_name"] for e in cat.list()] == [f"Ref.a.Img_{SECONDS}_{USECONDS:08d}.json",
+                                                    f"Ref.b.Img_{SECONDS}_{USECONDS:08d}.json"]
+    assert [e["state"] for e in cat.list()] == ["DETECTED", "DETECTED"]
+
+
+def test_truncated_product_is_listed_but_never_decoded(catalog):
+    catalog.set_auto_decode(True)
+    assert catalog.consider("cut.fdp", make_dp(data_size=100) + b"\x00" * 10)
+    (entry,) = catalog.list()
+    assert entry["incomplete"] is True and entry["state"] == "DETECTED"
+    assert entry["error"] == "file shorter than header DataSize, not decodable"
+    assert catalog.request_decode("cut.fdp") == "DETECTED"
+    assert not catalog.decode_next(block=False)
 
 
 def test_manual_decode_writes_json_and_publishes(catalog):
@@ -107,10 +157,24 @@ def test_manual_decode_writes_json_and_publishes(catalog):
     assert catalog.decode_next(block=False)
     (entry,) = catalog.list()
     assert entry["state"] == DecodeState.DECODED.value and entry["error"] is None
-    json_name = dp_json_filename("DpDemoContainer", SECONDS, USECONDS)
-    assert catalog.published == [json_name]
-    assert json.loads((catalog.directory / json_name).read_text())["Header"]["Id"]["value"] == CONTAINER_ID
+    assert catalog.published == [JSON_NAME]
+    assert json.loads((catalog.json_dir / JSON_NAME).read_text())["Header"]["Id"]["value"] == CONTAINER_ID
     assert not catalog.decode_next(block=False)
+
+
+def test_publish_failure_is_reported_and_retryable(tmp_path):
+    def refuse(name, path):
+        raise ConnectionError(f"bucket refused {path}")
+
+    cat = DataProductCatalog(fake_dictionaries(), tmp_path, publisher=refuse)
+    cat.consider("a.fdp", make_dp())
+    cat.request_decode("a.fdp")
+    cat.decode_next(block=False)
+    (entry,) = cat.list()
+    assert entry["state"] == "FAILED"
+    assert entry["error"].startswith("publish failed: ConnectionError: bucket refused <work-dir>")
+    assert str(tmp_path) not in entry["error"]
+    assert cat.request_decode("a.fdp") == "QUEUED"
 
 
 def test_auto_decode_queues_new_products_and_the_detected_backlog(catalog):
@@ -181,11 +245,10 @@ def test_catalog_is_bounded_oldest_first(tmp_path):
 
 def test_startup_scan_reuses_matching_json(tmp_path):
     cat = DataProductCatalog(fake_dictionaries(), tmp_path)
-    json_name = dp_json_filename("DpDemoContainer", SECONDS, USECONDS)
     cat.consider("a.fdp", make_dp())
     cat.request_decode("a.fdp")
     cat.decode_next(block=False)
-    existing = (tmp_path / json_name).read_bytes()
+    existing = (cat.json_dir / JSON_NAME).read_bytes()
 
     again = DataProductCatalog(fake_dictionaries(), tmp_path)
     assert again.consider("a.fdp", make_dp(), from_scan=True, existing_json=lambda n: existing)
@@ -193,6 +256,20 @@ def test_startup_scan_reuses_matching_json(tmp_path):
     fresh = DataProductCatalog(fake_dictionaries(), tmp_path / "other")
     assert fresh.consider("a.fdp", make_dp(), from_scan=True, existing_json=lambda n: None)
     assert fresh.list()[0]["state"] == DecodeState.DETECTED.value
+
+
+@pytest.mark.parametrize("existing", [b"not json", b'{"Header": {}}', None])
+def test_startup_scan_rejects_json_of_another_product(tmp_path, existing):
+    cat = DataProductCatalog(fake_dictionaries(), tmp_path)
+    if existing is None:  # a well-formed decode, of a product with another time
+        cat.consider("other.fdp", make_dp(seconds=SECONDS + 1))
+        cat.request_decode("other.fdp")
+        cat.decode_next(block=False)
+        existing = next(cat.json_dir.iterdir()).read_bytes()
+        cat.forget("other.fdp")
+    assert cat.consider("a.fdp", make_dp(), from_scan=True, existing_json=lambda n: existing)
+    (entry,) = cat.list()
+    assert entry["state"] == "DETECTED" and "does not match this product" in entry["error"]
 
 
 def test_disabled_without_containers(tmp_path):
@@ -208,9 +285,20 @@ def test_same_basename_in_two_directories_are_separate_products(catalog):
     assert catalog.consider("b/Dp.fdp", make_dp(seconds=SECONDS + 1, priority=9))
     catalog.request_decode("a/Dp.fdp")
     catalog.decode_next(block=False)
-    a_json = json.loads((catalog.directory / dp_json_filename("DpDemoContainer", SECONDS, USECONDS)).read_text())
+    a_json = json.loads((catalog.json_dir / JSON_NAME).read_text())
     assert a_json["Header"]["Time"]["seconds"] == SECONDS and a_json["Header"]["Priority"]["value"] == 3
-    assert (catalog.objects_dir / "a" / "Dp.fdp").exists() and (catalog.objects_dir / "b" / "Dp.fdp").exists()
+    assert len(list(catalog.objects_dir.iterdir())) == 2
+
+
+@pytest.mark.parametrize("names", [("x.tmp", "x"), ("x", "x.tmp"), ("a", "a/b"), ("q/b", "q")])
+def test_object_names_never_collide_in_the_staging_area(catalog, names):
+    for i, name in enumerate(names):
+        assert catalog.consider(name, make_dp(seconds=SECONDS + i))
+    for name in names:
+        catalog.request_decode(name)
+        catalog.decode_next(block=False)
+    assert [e["state"] for e in catalog.list()] == ["DECODED", "DECODED"]
+    assert all(path.is_file() and "." not in path.name for path in catalog.objects_dir.iterdir())
 
 
 def test_unsafe_object_names_are_ignored(catalog):
@@ -241,10 +329,9 @@ def test_forget_and_non_product_replacement_drop_entries_and_json(catalog):
     catalog.consider("x.fdp", make_dp())
     catalog.request_decode("x.fdp")
     catalog.decode_next(block=False)
-    json_name = dp_json_filename("DpDemoContainer", SECONDS, USECONDS)
-    assert (catalog.directory / json_name).exists()
+    assert (catalog.json_dir / JSON_NAME).exists()
     assert catalog.forget("x.fdp")
-    assert catalog.list() == [] and not (catalog.directory / json_name).exists()
+    assert catalog.list() == [] and not (catalog.json_dir / JSON_NAME).exists()
     assert not catalog.forget("x.fdp")
     catalog.consider("y.fdp", make_dp())
     assert not catalog.consider("y.fdp", b"not a product any more" * 8)
@@ -259,7 +346,53 @@ def test_eviction_unpublishes_decoded_json(tmp_path):
     cat.decode_next(block=False)
     cat.consider("1.fdp", make_dp(seconds=SECONDS + 1))
     assert [e["name"] for e in cat.list()] == ["1.fdp"]
-    assert removed == [dp_json_filename("DpDemoContainer", SECONDS, USECONDS)]
+    assert removed == [JSON_NAME]
+
+
+def test_recreated_object_releases_the_json_of_its_previous_content(tmp_path):
+    removed = []
+    cat = DataProductCatalog(fake_dictionaries(), tmp_path, unpublisher=removed.append)
+    cat.consider("a.fdp", make_dp())
+    cat.request_decode("a.fdp")
+    cat.decode_next(block=False)
+    cat.consider("copy.fdp", make_dp())
+    assert cat.list()[1]["state"] == "DUPLICATE"
+    cat.consider("a.fdp", make_dp(seconds=SECONDS + 1))
+    assert removed == [JSON_NAME] and not (cat.json_dir / JSON_NAME).exists()
+    states = {e["name"]: e["state"] for e in cat.list()}
+    assert states == {"copy.fdp": "DETECTED", "a.fdp": "DETECTED"}  # the waiting copy can be decoded now
+
+
+def test_object_recreated_while_queued_is_not_decoded(catalog):
+    catalog.consider("a.fdp", make_dp())
+    catalog.request_decode("a.fdp")
+    catalog.consider("a.fdp", make_dp(seconds=SECONDS + 1))
+    assert catalog.decode_next(block=False)  # the stale queue item is consumed without effect
+    assert catalog.list()[0]["state"] == "DETECTED" and catalog.published == []
+
+
+@pytest.mark.parametrize("replacement", [None, b"not a product any more" * 8])
+def test_object_removed_or_replaced_while_queued_leaves_nothing_behind(catalog, replacement):
+    catalog.consider("a.fdp", make_dp())
+    catalog.request_decode("a.fdp")
+    if replacement is None:
+        assert catalog.forget("a.fdp")
+    else:
+        assert not catalog.consider("a.fdp", replacement)
+    assert catalog.list() == []
+    assert catalog.decode_next(block=False)
+    assert catalog.list() == [] and catalog.published == []
+    assert not catalog.json_dir.exists() or list(catalog.json_dir.iterdir()) == []
+
+
+def test_object_removed_while_its_json_is_published_is_unpublished(tmp_path):
+    removed = []
+    cat = DataProductCatalog(fake_dictionaries(), tmp_path, unpublisher=removed.append,
+                             publisher=lambda name, path: cat.forget("a.fdp"))
+    cat.consider("a.fdp", make_dp())
+    cat.request_decode("a.fdp")
+    cat.decode_next(block=False)
+    assert cat.list() == [] and removed == [JSON_NAME] and list(cat.json_dir.iterdir()) == []
 
 
 def test_queue_full_rollback_is_published(catalog):
@@ -292,6 +425,24 @@ def test_failed_state_survives_restart(tmp_path):
     assert second.list()[0]["state"] == "DETECTED" and not (tmp_path / "failed.json").read_text().strip("{} \n")
 
 
+def test_failed_state_is_not_restored_for_a_file_of_another_size(tmp_path):
+    first = DataProductCatalog(fake_dictionaries(), tmp_path)
+    first.consider("bad.fdp", make_dp(corrupt="data"))
+    first.request_decode("bad.fdp")
+    first.decode_next(block=False)
+    second = DataProductCatalog(fake_dictionaries(), tmp_path)
+    second.consider("bad.fdp", make_dp() + b"\x00", from_scan=True)
+    assert second.list()[0]["state"] == "DETECTED"
+
+
+@pytest.mark.parametrize("content", ['{"a.fdp": 5}', '{"a.fdp": {"error": 1, "file_size": "x"}}', "[1]", "{"])
+def test_damaged_failed_json_is_ignored(tmp_path, content):
+    (tmp_path / "failed.json").write_text(content)
+    cat = DataProductCatalog(fake_dictionaries(), tmp_path)
+    assert cat.consider("a.fdp", make_dp(), from_scan=True)
+    assert cat.list()[0]["state"] == "DETECTED"
+
+
 # ---------------------------------------------------------------------- processor (YAMCS side, on fake buckets)
 
 
@@ -304,6 +455,7 @@ class FakeBucket:
         self.objects = {}
         self.clock = 0
         self.failing_downloads = set()
+        self.failing_uploads = set()
         self.uploads = []
 
     def put(self, name, data=b""):
@@ -321,6 +473,8 @@ class FakeBucket:
         return self.objects[name].data
 
     def upload_object(self, name, file_handle, content_type=None):
+        if name in self.failing_uploads:
+            raise ConnectionError("upload refused")
         self.uploads.append(name)
         self.put(name, file_handle.read())
 
@@ -345,7 +499,6 @@ def processor(tmp_path, monkeypatch):
     dictionary.write_text("{}")
     proc = processor_module.FPrimeDataProductProcessor("http://yamcs", "instance", str(dictionary),
                                                        work_dir=tmp_path / "work")
-    proc._published_json_names = set()
     proc.downlink, proc.output = buckets["fprimeFilesIn"], buckets["fprimeDataProducts"]
     return proc
 
@@ -376,6 +529,7 @@ def test_processor_retries_a_failed_download_a_bounded_number_of_times(processor
     assert processor._download_failures["a.fdp"] == processor_module.DOWNLOAD_ATTEMPTS
     processor.downlink.failing_downloads.clear()
     assert processor.scan(from_scan=False) == 0  # given up on that version of the object
+    assert "download of a.fdp failed 3 times" in processor._last_error
     processor.downlink.put("b.fdp", make_dp(seconds=SECONDS + 1))
     processor.downlink.failing_downloads.add("b.fdp")
     assert processor.scan(from_scan=False) == 0
@@ -386,16 +540,17 @@ def test_processor_retries_a_failed_download_a_bounded_number_of_times(processor
 def test_processor_applies_and_consumes_control_objects(processor):
     processor.downlink.put("DpCat/a.fdp", make_dp())
     processor.scan(from_scan=False)
-    for name in ("requests/DpCat/a.fdp", "requests/unknown.fdp", "requests/../../etc/passwd", "settings/other"):
+    for name in ("requests/DpCat/a.fdp", "requests/unknown.fdp", "settings/other"):
         processor.output.put(name)
-    processor.output.put("settings/auto_decode", b"maybe")
     processor._handle_control()
     assert not [name for name in processor.output.objects if name.startswith(("requests/", "settings/"))]
     assert processor.catalog.list()[0]["state"] == "QUEUED"
-    assert processor.catalog.auto_decode is False  # an invalid value changes nothing
     processor.output.put("settings/auto_decode", b" TRUE\n")
     processor._handle_control()
     assert processor.catalog.auto_decode is True
+    processor.output.put("settings/auto_decode", b"maybe")
+    processor._handle_control()
+    assert processor.catalog.auto_decode is True  # an invalid value changes nothing
     processor.output.put("settings/auto_decode", b"false")
     processor._handle_control()
     assert processor.catalog.auto_decode is False
@@ -414,10 +569,125 @@ def test_processor_publishes_decoded_json_and_the_catalog_on_change(processor):
     processor.catalog.request_decode("DpCat/a.fdp")
     assert processor.catalog.decode_next(block=False)
     processor._publish_catalog()
-    json_name = dp_json_filename("DpDemoContainer", SECONDS, USECONDS)
-    assert processor.output.uploads == ["catalog.json", json_name, "catalog.json"]
-    assert json.loads(processor.output.objects[json_name].data)["Header"]["Id"]["value"] == CONTAINER_ID
+    assert processor.output.uploads == ["catalog.json", "decoded/" + JSON_NAME, "catalog.json"]
+    assert json.loads(processor.output.objects["decoded/" + JSON_NAME].data)["Header"]["Id"]["value"] == CONTAINER_ID
     assert published_catalog(processor)["products"][0]["state"] == "DECODED"
+    del processor.downlink.objects["DpCat/a.fdp"]
+    processor.scan(from_scan=False)
+    assert "decoded/" + JSON_NAME not in processor.output.objects
+
+
+def test_processor_republishes_an_unchanged_catalog_as_a_liveness_signal(processor, monkeypatch):
+    now = [1000.0]
+    monkeypatch.setattr(processor_module.time, "monotonic", lambda: now[0])
+    processor._publish_catalog()
+    now[0] += processor_module.LIVENESS_PERIOD - 0.1
+    processor._publish_catalog()
+    assert processor.output.uploads == ["catalog.json"]
+    now[0] += 0.2
+    processor._publish_catalog()
+    assert processor.output.uploads == ["catalog.json", "catalog.json"]
+
+
+def test_processor_reports_a_failed_publish_until_one_succeeds(processor):
+    processor.downlink.put("a.fdp", make_dp())
+    processor.scan(from_scan=False)
+    processor.output.failing_uploads.add("decoded/" + JSON_NAME)
+    processor.catalog.request_decode("a.fdp")
+    processor.catalog.decode_next(block=False)
+    processor._publish_catalog()
+    catalog = published_catalog(processor)
+    assert catalog["products"][0]["state"] == "FAILED"
+    assert catalog["processor"]["last_error"].startswith(f"publishing {JSON_NAME} failed")
+    processor.output.failing_uploads.clear()
+    processor.catalog.request_decode("a.fdp")
+    processor.catalog.decode_next(block=False)
+    processor._publish_catalog()
+    catalog = published_catalog(processor)
+    assert catalog["products"][0]["state"] == "DECODED" and catalog["processor"]["last_error"] is None
+
+
+def test_processor_considers_objects_oldest_first_and_skips_by_size(processor, monkeypatch):
+    processor.downlink.put("z.fdp", make_dp())
+    processor.downlink.put("a.fdp", make_dp(seconds=SECONDS + 1))
+    processor.downlink.put("tiny", b"x")
+    monkeypatch.setattr(processor_module, "MAX_OBJECT_SIZE", len(make_dp()))
+    processor.downlink.put("huge.fdp", make_dp() + b"\x00")
+    downloads = []
+    download = processor.downlink.download_object
+    processor.downlink.download_object = lambda name: downloads.append(name) or download(name)
+    assert processor.scan(from_scan=False) == 2
+    assert downloads == ["z.fdp", "a.fdp"]
+    assert [product["name"] for product in processor.catalog.list()] == ["z.fdp", "a.fdp"]
+
+
+def test_processor_scan_survives_an_object_that_cannot_be_considered(processor, monkeypatch):
+    processor.downlink.put("a.fdp", make_dp())
+    processor.downlink.put("b.fdp", make_dp(seconds=SECONDS + 1))
+    consider = processor.catalog.consider
+
+    def failing(name, *args, **kwargs):
+        if name == "a.fdp":
+            raise ValueError("embedded null byte")
+        return consider(name, *args, **kwargs)
+
+    monkeypatch.setattr(processor.catalog, "consider", failing)
+    assert processor.scan(from_scan=True) == 1
+
+
+def test_processor_start_restores_state_and_voids_stale_control_objects(processor, monkeypatch):
+    processor.downlink.put("a.fdp", make_dp())
+    processor.downlink.put("b.fdp", make_dp(seconds=SECONDS + 1))
+    processor.scan(from_scan=False)
+    processor.catalog.request_decode("a.fdp")
+    processor.catalog.decode_next(block=False)
+    processor.output.put("requests/b.fdp")
+    processor.output.put("settings/auto_decode", b"true")
+
+    restarted = processor_module.FPrimeDataProductProcessor("http://yamcs", "instance", str(processor.dictionary_path),
+                                                            work_dir=processor.work_dir)
+
+    def stop(period):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(processor_module.time, "sleep", stop)
+    with pytest.raises(KeyboardInterrupt):
+        restarted.start()
+    catalog = published_catalog(processor)
+    assert {product["name"]: product["state"] for product in catalog["products"]} == {"a.fdp": "DECODED",
+                                                                                      "b.fdp": "DETECTED"}
+    assert catalog["auto_decode"] is False
+    assert sorted(processor.output.objects) == ["catalog.json", "decoded/" + JSON_NAME]
+
+
+def test_processor_without_containers_does_not_read_the_downlink_bucket(processor, monkeypatch):
+    monkeypatch.setattr(processor.catalog, "_enabled", False)
+    processor.downlink.put("a.fdp", make_dp())
+    processor.downlink.list_objects = None  # any use would raise
+    assert processor.scan(from_scan=False) == 0
+
+
+def test_work_dir_is_private_and_never_a_prepared_link(tmp_path):
+    work_dir = tmp_path / "work"
+    processor_module.prepare_work_dir(work_dir)
+    assert work_dir.stat().st_mode & 0o777 == 0o700
+    (tmp_path / "elsewhere").mkdir()
+    (tmp_path / "link").symlink_to(tmp_path / "elsewhere")
+    with pytest.raises(PermissionError):
+        processor_module.prepare_work_dir(tmp_path / "link")
+    assert processor_module.default_work_dir("a") != processor_module.default_work_dir("b")
+    assert "FPRIME_DOWNLINK_DIR" not in str(processor_module.default_work_dir("a"))
+
+
+def test_command_line_requires_a_dictionary(monkeypatch, capsys):
+    from fprime_yamcs.dataproducts import __main__ as cli
+
+    monkeypatch.delenv("FPRIME_DICTIONARY", raising=False)
+    monkeypatch.setattr(cli.sys, "argv", ["fprime-yamcs-dataproducts"])
+    with pytest.raises(SystemExit) as exit_info:
+        cli.main()
+    assert exit_info.value.code != 0
+    assert "FPRIME_DICTIONARY" in capsys.readouterr().err
 
 
 def test_processor_sizes_the_catalog_to_the_output_bucket(processor, tmp_path):

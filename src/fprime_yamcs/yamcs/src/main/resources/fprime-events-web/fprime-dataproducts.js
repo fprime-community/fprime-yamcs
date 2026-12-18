@@ -14,6 +14,7 @@
 
 const DP_BUCKET = "fprimeDataProducts";
 const FILES_BUCKET = "fprimeFilesIn";
+const JSON_PREFIX = "decoded/";
 const CATALOG_OBJECT = "catalog.json";
 const POLL_MS = 2000;
 const PENDING_MS = 5000; // auto-decode checkbox
@@ -199,7 +200,7 @@ class FprimeDataProductsElement extends HTMLElement {
     this._timer = null;
     this._catalog = null;
     this._clockOffsetMs = 0; // browser clock minus server clock, from the Date header of the last catalog response
-    this._pending = new Map(); // product name -> state when the decode was requested
+    this._pending = new Map(); // product name -> {state, until}: state at the decode request, report deadline
     this._autoPending = null; // {value, until}: optimistic checkbox value until the server confirms it
     this._rows = new Map(); // product name -> {signature, row}
     this._inFlight = false;
@@ -485,7 +486,7 @@ class FprimeDataProductsElement extends HTMLElement {
     if (product.state === "DECODED" || product.state === "DUPLICATE") {
       actions.appendChild(document.createTextNode(" "));
       const link = document.createElement("a");
-      link.href = this._client.getObjectURL(DP_BUCKET, product.json_name);
+      link.href = this._client.getObjectURL(DP_BUCKET, JSON_PREFIX + product.json_name);
       link.download = product.json_name;
       link.textContent = ".json";
       link.title = product.json_name;

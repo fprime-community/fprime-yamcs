@@ -178,7 +178,12 @@ public class FprimeFilePacketService extends AbstractFileTransferService impleme
      * into the root so a destination can never escape the bucket or the mirror directory.
      */
     static String bucketObjectName(String destinationPath) {
-        String objectName = java.nio.file.Paths.get("/", destinationPath).normalize().toString().substring(1);
+        String objectName;
+        try {
+            objectName = java.nio.file.Paths.get("/", destinationPath).normalize().toString().substring(1);
+        } catch (java.nio.file.InvalidPathException e) {
+            return null;
+        }
         if (objectName.isEmpty() || objectName.equals("..") || objectName.startsWith("../")) {
             return null;
         }
@@ -1043,6 +1048,7 @@ public class FprimeFilePacketService extends AbstractFileTransferService impleme
         String objectName = bucketObjectName(inflight.destinationPath);
         if (objectName == null) {
             LOG.warn("Rejecting downlink destination outside the bucket root: {}", inflight.destinationPath);
+            failInflight("destination is not a file inside the bucket: " + inflight.destinationPath);
             return;
         }
 

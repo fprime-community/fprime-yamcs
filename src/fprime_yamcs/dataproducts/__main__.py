@@ -14,7 +14,7 @@ import time
 from pathlib import Path
 
 from .logging import logger
-from .processor import DEFAULT_IN_BUCKET, DEFAULT_OUT_BUCKET, FPrimeDataProductProcessor, default_work_dir
+from .processor import DEFAULT_IN_BUCKET, DEFAULT_OUT_BUCKET, FPrimeDataProductProcessor
 
 
 def parse_args():
@@ -33,7 +33,8 @@ def parse_args():
     parser.add_argument("--out-bucket", default=DEFAULT_OUT_BUCKET,
                         help=f"Bucket for the catalog and decoded JSON (default: {DEFAULT_OUT_BUCKET})")
     parser.add_argument("--work-dir", type=Path, default=None,
-                        help=f"Local working directory (default: $FPRIME_DOWNLINK_DIR or {default_work_dir()})")
+                        help="Local working directory, kept across restarts "
+                             "(default: <tempdir>/fprime-dataproducts-<uid>-<instance>)")
     parser.add_argument("--verbose", "-v", action="store_true", help="Enable verbose logging")
     args = parser.parse_args()
     if args.dictionary is None:

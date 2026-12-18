@@ -12,7 +12,8 @@
  *
  * Two custom elements are defined:
  *  - <fprime-yamcs>: initializer element (named after the Yamcs plugin id),
- *    instantiated by yamcs-web at startup to register the sidebar item and
+ *    instantiated by yamcs-web at startup to register the sidebar items (F´ Events,
+ *    F´ Data Products) and
  *    mount the data-flow orb (see fprime-dataflow.js).
  *  - <fprime-events>: the event display page, mounted at /ext/fprime-events.
  */
