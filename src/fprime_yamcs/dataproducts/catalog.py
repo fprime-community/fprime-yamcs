@@ -7,7 +7,8 @@ Products are detected by sniffing the data product header (including its CRC) th
 DataProductDecoder.decode_header() and listed with their container (resolved through the topology dictionary) and
 header time stamp. Decoding runs on one daemon worker thread fed by a bounded queue, either on request or
 automatically when the auto-decode flag is set, and writes <ContainerShortName>_<sec:08d>_<usec:08d>.json (the name
-`fprime-dp decode --rename-id` produces). Publishing the JSON (to a YAMCS bucket) is delegated to a `publisher`
+`fprime-dp decode --rename-id` produces; the full container name replaces a short name that several containers
+share, Dp_<id:08d> the name of a container the dictionary lacks). Publishing the JSON (to a YAMCS bucket) is delegated to a `publisher`
 callable so this module stays free of YAMCS client code.
 
 The catalog lists nothing when the dictionary has no data product containers (`enabled` is False).
@@ -419,6 +420,22 @@ class DataProductCatalog:
                 self._unpublisher(json_name)
             except Exception as exc:
                 logger.warning("Unpublishing %s failed: %s", json_name, exc)
+
+    def json_names(self) -> set:
+        """JSON names of the listed products"""
+        with self._lock:
+            return {entry.json_name for entry in self._entries.values()}
+
+    def remove_unowned_files(self):
+        """Remove staged copies and decoded JSON left by a previous run for products that are no longer listed"""
+        with self._lock:
+            staged = {entry.path for entry in self._entries.values()}
+            decoded = {self.json_dir / entry.json_name for entry in self._entries.values()}
+            for directory, kept in ((self.objects_dir, staged), (self.json_dir, decoded)):
+                if directory.is_dir():
+                    for path in directory.iterdir():
+                        if path not in kept and path.is_file():
+                            self._remove(path)
 
     def _forget_not_product(self, name: str):
         """An object listed earlier was re-created with content that is not a data product"""

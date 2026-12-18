@@ -6,6 +6,7 @@ the tests register on the ConfigManager; a fake dictionary provides one containe
 
 import datetime
 import json
+import os
 import struct
 from types import SimpleNamespace
 
@@ -529,7 +530,15 @@ def test_processor_retries_a_failed_download_a_bounded_number_of_times(processor
     assert processor._download_failures["a.fdp"] == processor_module.DOWNLOAD_ATTEMPTS
     processor.downlink.failing_downloads.clear()
     assert processor.scan(from_scan=False) == 0  # given up on that version of the object
-    assert "download of a.fdp failed 3 times" in processor._last_error
+    assert "download of a.fdp failed 3 times" in processor.last_error
+    processor.downlink.put("b.fdp", make_dp(seconds=SECONDS + 1))  # another product's success does not hide it
+    processor.scan(from_scan=False)
+    processor.catalog.request_decode("b.fdp")
+    processor.catalog.decode_next(block=False)
+    assert "download of a.fdp failed 3 times" in processor.last_error
+    del processor.downlink.objects["a.fdp"]
+    processor.scan(from_scan=False)
+    assert processor.last_error is None
     processor.downlink.put("b.fdp", make_dp(seconds=SECONDS + 1))
     processor.downlink.failing_downloads.add("b.fdp")
     assert processor.scan(from_scan=False) == 0
@@ -610,6 +619,9 @@ def test_processor_reports_a_failed_publish_until_one_succeeds(processor):
 def test_processor_considers_objects_oldest_first_and_skips_by_size(processor, monkeypatch):
     processor.downlink.put("z.fdp", make_dp())
     processor.downlink.put("a.fdp", make_dp(seconds=SECONDS + 1))
+    listing = processor.downlink.list_objects  # the bucket lists by name, not by age
+    processor.downlink.list_objects = lambda prefix=None: SimpleNamespace(
+        objects=sorted(listing(prefix).objects, key=lambda info: info.name))
     processor.downlink.put("tiny", b"x")
     monkeypatch.setattr(processor_module, "MAX_OBJECT_SIZE", len(make_dp()))
     processor.downlink.put("huge.fdp", make_dp() + b"\x00")
@@ -660,14 +672,43 @@ def test_processor_start_restores_state_and_voids_stale_control_objects(processo
     assert sorted(processor.output.objects) == ["catalog.json", "decoded/" + JSON_NAME]
 
 
+def test_processor_start_removes_what_was_decoded_for_objects_that_are_gone(processor, monkeypatch):
+    processor.downlink.put("a.fdp", make_dp())
+    processor.scan(from_scan=False)
+    processor.catalog.request_decode("a.fdp")
+    processor.catalog.decode_next(block=False)
+    del processor.downlink.objects["a.fdp"]  # removed while the processor is down
+    restarted = processor_module.FPrimeDataProductProcessor("http://yamcs", "instance", str(processor.dictionary_path),
+                                                            work_dir=processor.work_dir)
+
+    def stop(period):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(processor_module.time, "sleep", stop)
+    with pytest.raises(KeyboardInterrupt):
+        restarted.start()
+    assert sorted(processor.output.objects) == ["catalog.json"]
+    assert list(restarted.catalog.json_dir.iterdir()) == [] and list(restarted.catalog.objects_dir.iterdir()) == []
+
+
+def test_processor_clears_a_catalog_publish_error_when_publishing_recovers(processor):
+    processor.output.failing_uploads.add("catalog.json")
+    processor._publish_catalog(force=True)
+    assert processor.last_error.startswith("publishing catalog.json failed")
+    processor.output.failing_uploads.clear()
+    processor._publish_catalog(force=True)
+    assert processor.last_error is None
+
+
 def test_processor_without_containers_does_not_read_the_downlink_bucket(processor, monkeypatch):
     monkeypatch.setattr(processor.catalog, "_enabled", False)
     processor.downlink.put("a.fdp", make_dp())
-    processor.downlink.list_objects = None  # any use would raise
-    assert processor.scan(from_scan=False) == 0
+    listings = []
+    processor.downlink.list_objects = lambda prefix=None: listings.append(prefix)
+    assert processor.scan(from_scan=False) == 0 and listings == []
 
 
-def test_work_dir_is_private_and_never_a_prepared_link(tmp_path):
+def test_work_dir_is_private_and_never_a_prepared_link(tmp_path, monkeypatch):
     work_dir = tmp_path / "work"
     processor_module.prepare_work_dir(work_dir)
     assert work_dir.stat().st_mode & 0o777 == 0o700
@@ -676,7 +717,36 @@ def test_work_dir_is_private_and_never_a_prepared_link(tmp_path):
     with pytest.raises(PermissionError):
         processor_module.prepare_work_dir(tmp_path / "link")
     assert processor_module.default_work_dir("a") != processor_module.default_work_dir("b")
+    work_dir.chmod(0o755)
+    processor_module.prepare_work_dir(work_dir)
+    assert work_dir.stat().st_mode & 0o777 == 0o700
+    with monkeypatch.context() as patch:
+        patch.setattr(processor_module.os, "getuid", lambda uid=os.getuid(): uid + 1)
+        with pytest.raises(PermissionError):
+            processor_module.prepare_work_dir(work_dir)
+    shared = tmp_path / "shared"  # a directory the operator names is used as it is
+    shared.mkdir()
+    shared.chmod(0o775)
+    processor_module.prepare_work_dir(shared, explicit=True)
+    processor_module.prepare_work_dir(tmp_path / "link", explicit=True)
+    assert shared.stat().st_mode & 0o777 == 0o775
     assert "FPRIME_DOWNLINK_DIR" not in str(processor_module.default_work_dir("a"))
+
+
+def test_default_work_dir_is_per_instance(processor, monkeypatch, tmp_path):
+    monkeypatch.setattr(processor_module.tempfile, "gettempdir", lambda: str(tmp_path))
+    proc = processor_module.FPrimeDataProductProcessor("http://yamcs", "mission-a", str(processor.dictionary_path))
+    assert proc.work_dir.parent == tmp_path and proc.work_dir.name.endswith("-mission-a")
+
+
+def test_command_line_exits_1_when_the_processor_cannot_start(monkeypatch, tmp_path):
+    from fprime_yamcs.dataproducts import __main__ as cli
+
+    monkeypatch.setattr(cli.sys, "argv", ["fprime-yamcs-dataproducts", "--dictionary", str(tmp_path / "missing.json")])
+    monkeypatch.setattr(cli, "FPrimeDataProductProcessor", lambda **kwargs: (_ for _ in ()).throw(OSError("no")))
+    with pytest.raises(SystemExit) as exit_info:
+        cli.main()
+    assert exit_info.value.code == 1
 
 
 def test_command_line_requires_a_dictionary(monkeypatch, capsys):

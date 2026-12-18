@@ -47,7 +47,7 @@ class FprimeFilePacketServiceTest {
     void bucketObjectNamesNeverEscapeTheRoot() {
         assertEquals("etc/passwd", FprimeFilePacketService.bucketObjectName("../../etc/passwd"));
         assertEquals("b", FprimeFilePacketService.bucketObjectName("a/../../b"));
-        for (String destination : new String[] { "", "/", ".", "..", "../..", "a/.." }) {
+        for (String destination : new String[] { "", "/", ".", "..", "../..", "a/..", "a\u0000b.fdp" }) {
             assertNull(FprimeFilePacketService.bucketObjectName(destination), destination);
         }
     }

@@ -50,8 +50,16 @@ def default_work_dir(instance: str = "fprime-project") -> pathlib.Path:
     return pathlib.Path(tempfile.gettempdir()) / f"fprime-dataproducts-{user}-{instance}"
 
 
-def prepare_work_dir(path: pathlib.Path):
-    """Create the working directory for this user only; refuse one that somebody else could have prepared"""
+def prepare_work_dir(path: pathlib.Path, explicit: bool = False):
+    """Create the working directory for this user only (mode 0700).
+
+    The default one has a guessable name in a shared directory, so an existing one is refused when somebody else
+    could have prepared it (a symbolic link, another owner) and is made private again. A directory the operator
+    names with --work-dir is used as it is: links are followed and its mode is left alone.
+    """
+    if explicit:
+        path.mkdir(mode=0o700, parents=True, exist_ok=True)
+        return
     path.mkdir(mode=0o700, parents=True, exist_ok=True)
     info = os.lstat(path)
     if not stat.S_ISDIR(info.st_mode):
@@ -77,7 +85,7 @@ class FPrimeDataProductProcessor:
         self._download_failures = {}  # object name -> failed attempts on the current version
         self._published_revision = -1
         self._published_at = 0.0
-        self._last_error = None
+        self._errors = {}  # error source -> text, cleared when that source next succeeds
 
         logger.info("Connecting to YAMCS at %s, instance: %s", yamcs_url, yamcs_instance)
         self.client = YamcsClient(yamcs_url)
@@ -89,7 +97,7 @@ class FPrimeDataProductProcessor:
         Dictionaries.load_dictionaries_into_config(str(self.dictionary_path))
         self.dictionaries = Dictionaries()
         self.dictionaries.load_dictionaries(str(self.dictionary_path), None, None)
-        prepare_work_dir(self.work_dir)
+        prepare_work_dir(self.work_dir, explicit=bool(work_dir))
         self._ensure_buckets()
         # Decoded JSON lives in the output bucket, whose object cap (YAMCS default 1000) bounds the catalog
         max_objects = self.out_bucket.max_object_count or CATALOG_LIMIT
@@ -100,6 +108,11 @@ class FPrimeDataProductProcessor:
             logger.info("%d data product containers in the dictionary", len(self.dictionaries.dp_container_id))
         else:
             logger.warning("Dictionary has no data product containers: the catalog stays empty")
+
+    @property
+    def last_error(self) -> Optional[str]:
+        """The most recent problem that still stands, for the page's banner"""
+        return next(reversed(self._errors.values()), None)
 
     # ------------------------------------------------------------------ bucket helpers
 
@@ -113,9 +126,9 @@ class FPrimeDataProductProcessor:
             with open(path, "rb") as file_handle:
                 self.out_bucket.upload_object(JSON_PREFIX + json_name, file_handle, content_type="application/json")
         except Exception as exc:
-            self._last_error = f"publishing {json_name} failed: {exc}"
+            self._errors["json"] = f"publishing {json_name} failed: {exc}"
             raise
-        self._last_error = None
+        self._errors.pop("json", None)
         logger.info("Published %s to bucket %s", json_name, self.out_bucket_name)
 
     def _existing_json(self, json_name: str) -> Optional[bytes]:
@@ -155,10 +168,12 @@ class FPrimeDataProductProcessor:
             if attempts < DOWNLOAD_ATTEMPTS:
                 self._seen.pop(info.name, None)  # retried on the next poll
             else:
-                self._last_error = f"download of {info.name} failed {attempts} times, object ignored: {exc}"
+                self._errors[("download", info.name)] = (
+                    f"download of {info.name} failed {attempts} times, object ignored: {exc}")
             logger.warning("Download of %s failed (attempt %d/%d): %s", info.name, attempts, DOWNLOAD_ATTEMPTS, exc)
             return False
         self._download_failures.pop(info.name, None)
+        self._errors.pop(("download", info.name), None)
         received = utc_iso(info.created) if info.created else utc_iso()
         listed = self.catalog.consider(info.name, data, received=received, from_scan=from_scan,
                                        existing_json=self._existing_json if from_scan else None)
@@ -187,6 +202,7 @@ class FPrimeDataProductProcessor:
         for name in [name for name in self._seen if name not in present]:
             self._seen.pop(name, None)
             self._download_failures.pop(name, None)
+            self._errors.pop(("download", name), None)
             self.catalog.forget(name)
         return count
 
@@ -202,15 +218,12 @@ class FPrimeDataProductProcessor:
         for info in objects:
             if info.name.startswith(REQUEST_PREFIX):
                 name = info.name[len(REQUEST_PREFIX):]
-                if ".." in pathlib.PurePosixPath(name).parts:
-                    logger.warning("Ignoring unsafe decode request %r", name)
-                else:
-                    try:
-                        logger.info("Decode requested for %s: %s", name, self.catalog.request_decode(name))
-                    except UnknownProduct:
-                        logger.warning("Decode requested for unknown product %s", name)
-                    except DecodeQueueFull:
-                        logger.warning("Decode queue full, request for %s dropped", name)
+                try:  # the name is only looked up in the catalog, never used as a path
+                    logger.info("Decode requested for %s: %s", name, self.catalog.request_decode(name))
+                except UnknownProduct:
+                    logger.warning("Decode requested for unknown product %s", name)
+                except DecodeQueueFull:
+                    logger.warning("Decode queue full, request for %s dropped", name)
                 self._delete_quietly(info.name)
             elif info.name.startswith(SETTING_PREFIX):
                 if info.name == AUTO_DECODE_SETTING:
@@ -235,15 +248,16 @@ class FPrimeDataProductProcessor:
         if not force and revision == self._published_revision and now - self._published_at < LIVENESS_PERIOD:
             return
         snapshot = self.catalog.snapshot()
-        snapshot["processor"] = {"last_error": self._last_error, "poll_period": POLL_PERIOD,
+        snapshot["processor"] = {"last_error": self.last_error, "poll_period": POLL_PERIOD,
                                  "liveness_period": LIVENESS_PERIOD}
         body = json.dumps(snapshot, indent=1).encode("utf-8")
         try:
             self.out_bucket.upload_object(CATALOG_OBJECT, io.BytesIO(body), content_type="application/json")
             self._published_revision = snapshot["revision"]
             self._published_at = now
+            self._errors.pop("catalog", None)
         except Exception as exc:
-            self._last_error = f"publishing {CATALOG_OBJECT} failed: {exc}"
+            self._errors["catalog"] = f"publishing {CATALOG_OBJECT} failed: {exc}"
             logger.warning("Publishing %s failed: %s", CATALOG_OBJECT, exc)
 
     # ------------------------------------------------------------------ main loop
@@ -262,6 +276,11 @@ class FPrimeDataProductProcessor:
             except Exception:
                 pass
         listed = self.scan(from_scan=True)
+        # What a previous run decoded for objects that are gone would never be removed otherwise
+        for name in sorted(self._published_json_names - {JSON_PREFIX + name for name in self.catalog.json_names()}):
+            logger.info("Removing %s: its data product is no longer in bucket %s", name, self.in_bucket_name)
+            self._delete_quietly(name)
+        self.catalog.remove_unowned_files()
         logger.info("Startup scan: %d data products among the objects of bucket %s", listed, self.in_bucket_name)
         self.catalog.start()
         self._publish_catalog(force=True)
