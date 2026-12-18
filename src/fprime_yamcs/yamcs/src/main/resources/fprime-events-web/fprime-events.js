@@ -619,7 +619,7 @@ class FprimeYamcsInitializer extends HTMLElement {
     // The page itself is defined in fprime-dataproducts.js
     service.addNavItem("archive", {
       path: "ext/fprime-dataproducts",
-      label: "F´ Data Products",
+      label: "F´ Data Products (exp.)",
       icon: "inventory_2",
     });
     // Mount the GDS-style data-flow orb (defined in fprime-dataflow.js);

@@ -42,7 +42,7 @@ services:
       command: ["fprime-yamcs-tlmchan"]
       restart: "always"
       logLevel: INFO
-  # Detects F Prime data products among the files downlinked into the fprimeFilesIn bucket, lists and decodes
+  # EXPERIMENTAL. Detects F Prime data products among the files downlinked into the fprimeFilesIn bucket, lists and decodes
   # them into the fprimeDataProducts bucket for the F´ Data Products web page.
   - class: org.yamcs.ProcessRunner
     args:

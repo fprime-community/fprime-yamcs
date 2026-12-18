@@ -59,6 +59,15 @@ const PAGE_STYLE = `
     cursor: pointer;
     user-select: none;
   }
+  .fp-experimental {
+    padding: 1px 6px;
+    border: 1px solid #b26a00;
+    border-radius: 2px;
+    color: #b26a00;
+    font-weight: 500;
+    text-transform: uppercase;
+    cursor: help;
+  }
   .fp-status {
     margin-left: auto;
     color: rgba(0, 0, 0, 0.54);
@@ -322,6 +331,11 @@ class FprimeDataProductsElement extends HTMLElement {
     autoLabel.appendChild(this._autoBox);
     autoLabel.appendChild(document.createTextNode("Auto-decode new products"));
     toolbar.appendChild(autoLabel);
+    const badge = document.createElement("span");
+    badge.className = "fp-experimental";
+    badge.textContent = "Experimental";
+    badge.title = "This page and its data product catalog are experimental and may change or be removed in a future release";
+    toolbar.appendChild(badge);
     this._status = document.createElement("span");
     this._status.className = "fp-status";
     toolbar.appendChild(this._status);

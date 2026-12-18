@@ -71,6 +71,9 @@ Telemetry flow is detected from the selected processor's TM statistics stream (r
 
 ## fprime-yamcs-dataproducts: Data Product Catalog
 
+> [!WARNING]
+> **Experimental.** The data product catalog and the F´ Data Products page are experimental: the bucket layout (`catalog.json`, `requests/`, `settings/`), command line options and page may change or be removed in any release without a deprecation period. Do not rely on them for mission operations yet; feedback is welcome in the [issue tracker](https://github.com/fprime-community/fprime-yamcs/issues).
+
 `fprime-yamcs-dataproducts` watches the `fprimeFilesIn` bucket where completed F Prime file downlinks land, recognizes [data products](https://fprime.jpl.nasa.gov/latest/docs/user-manual/data-products/) by their CRC-validated binary header (not by file name), and publishes a catalog of them to the `fprimeDataProducts` bucket together with the decoded JSON (`<ContainerShortName>_<sec:08d>_<usec:08d>.json`, the `fprime-gds` naming). Decoding reuses the `fprime-gds` data product decoder and runs on one background worker with a bounded queue; the catalog keeps the newest products up to the output bucket's object limit (YAMCS default 1000) and removes their JSON when they age out. Staged copies live in a private working directory (`--work-dir`, default `$FPRIME_DOWNLINK_DIR/.dataproducts` or a temp directory). It is launched automatically by `fprime-yamcs` as a bundled `ProcessRunner` service; run it directly when operating YAMCS without the full launcher.
 
 ### F´ Data Products Web Display

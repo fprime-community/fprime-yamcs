@@ -20,7 +20,7 @@ from .processor import DEFAULT_IN_BUCKET, DEFAULT_OUT_BUCKET, FPrimeDataProductP
 def parse_args():
     """Parse command line arguments"""
     parser = argparse.ArgumentParser(
-        description="F Prime data product catalog for YAMCS: detects data products among downlinked files, "
+        description="[EXPERIMENTAL] F Prime data product catalog for YAMCS: detects data products among downlinked files, "
                     "lists and decodes them for the F´ Data Products web page")
     parser.add_argument("--yamcs-url", default="http://localhost:8090",
                         help="YAMCS server URL (default: http://localhost:8090)")
@@ -46,6 +46,7 @@ def parse_args():
 def main():
     """Main entry point for the data product processor"""
     args = parse_args()
+    logger.warning("fprime-yamcs-dataproducts is experimental: its interface may change in any release")
     try:
         processor = FPrimeDataProductProcessor(
             yamcs_url=args.yamcs_url,
